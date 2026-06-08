@@ -59,6 +59,18 @@ _VIEW_RESULT_CACHE_MAX = 64
 # budget, instead of min/max-enveloping a 150k×256 full-rate window every
 # request. Levels coarser than the tensor (target >= time length) are skipped.
 _LOD_LEVELS: tuple[int, ...] = (4_000, 16_000, 64_000)
+# Safety cap on un-decimated (downsample=NONE) time windows. A full-resolution
+# timeseries/raster request lets the frontend inspect every sample (e.g. ripples
+# 100–250 Hz) but must be bounded so a frontend bug can't request a 600 s
+# un-decimated payload and OOM/stall the single-worker server.
+MAX_FULLRES_SAMPLES = 60_000
+# Safety cap on the windowed element count read from a LAZY (memory-mapped)
+# recording, per slice. A lazy .lfp is served Neuroscope-style — only the visible
+# window is read from disk — so any single view must stay bounded; a full-session
+# (or huge-zoom) read would materialise the whole file into RAM and OOM the single
+# worker. 64 M elements ≈ 256 MB float32 worst-case (e.g. ~200 s × 256 ch);
+# normal bounded windows (tens of seconds × channels) are far below it. Over → 400.
+MAX_LAZY_WINDOW_CELLS = 64_000_000
 _VIEW_REGISTRY: dict[frozenset[str], list[str]] = {
     frozenset({"time", "AP", "ML"}): ["timeseries", "spatial_map", "raster", "propagation_frame", "propagation_movie", "navigator", "psd_live", "spectrogram_live", "event_average"],
     frozenset({"time", "channel"}): ["timeseries", "raster", "navigator", "psd_live", "spectrogram_live", "event_average"],
@@ -378,7 +390,14 @@ class ServerState:
     def _get_processed_tensor(self, name: str) -> xr.DataArray:
         """Get processed version of tensor, using cache if available."""
         node = self.get_node(name)
-        params_hash = self.processing.model_dump_json()
+        masked_ids = self.channel_masks.get(name, [])
+        # Masks join the processing hash: spatial smoothing now excludes masked
+        # channels (so a bad channel can't leak into neighbours), which makes the
+        # processed / LOD / channel-scale caches mask-dependent. A mask change
+        # therefore invalidates them here.
+        params_hash = self.processing.model_dump_json() + "|masks=" + json.dumps(
+            self.channel_masks, sort_keys=True
+        )
 
         if self._processed_params_hash != params_hash:
             self._processed_cache.clear()
@@ -389,7 +408,7 @@ class ServerState:
 
         if name not in self._processed_cache:
             try:
-                processed = apply_processing(node.data, self.processing)
+                processed = apply_processing(node.data, self.processing, masked_ids=masked_ids)
                 self._processing_errors.pop(name, None)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger(__name__).warning(
@@ -489,6 +508,10 @@ class ServerState:
             self._view_result_cache.move_to_end(key)
             return cached
         result = self._prepare_slice_uncached(name, request)
+        # Strip internal lazy-source markers (the navigator-overview DataArray and
+        # the _lazy_source flag) so they never reach the Arrow encoder's metadata.
+        result[1].attrs.pop("_nav_overview", None)
+        result[1].attrs.pop("_lazy_source", None)
         self._view_result_cache[key] = result
         self._view_result_cache.move_to_end(key)
         while len(self._view_result_cache) > _VIEW_RESULT_CACHE_MAX:
@@ -535,7 +558,11 @@ class ServerState:
         # point budget; bandpass overlays need true sample spacing so they keep
         # the full-rate path (provider withheld).
         lod_provider = None
-        if request.view_type in {"timeseries", "navigator"} and request.bandpass is None:
+        if (
+            request.view_type in {"timeseries", "navigator"}
+            and request.bandpass is None
+            and not _is_lazy(data)  # lazy/memmap: no full-tensor pyramid (Neuroscope2)
+        ):
             lod_provider = lambda: self._get_lod_levels(name, data)  # noqa: E731
         # #2: only the timeseries view z-scores for stacked display; hand it the
         # window-independent per-channel scale so amplitude is stable across pan.
@@ -1002,6 +1029,17 @@ def _apply_channel_mask_nan(data: xr.DataArray, masked_ids: list[int]) -> xr.Dat
     return data
 
 
+def _is_lazy(data: xr.DataArray) -> bool:
+    """True when the array is memmap/dask-backed (lazy) rather than in RAM.
+
+    Large .lfp recordings are served as a raw ``np.memmap`` (Neuroscope2 model,
+    marked ``attrs['_lazy_source']``) so only the windowed slice is read from
+    disk; full-tensor operations (the LOD pyramid build, full-recording
+    processing) must be avoided for them. The ``chunks`` check also covers any
+    dask-backed source."""
+    return bool(data.attrs.get("_lazy_source")) or getattr(data, "chunks", None) is not None
+
+
 def apply_slice_request(
     data: xr.DataArray,
     request: TensorSliceRequestDTO,
@@ -1029,6 +1067,15 @@ def apply_slice_request(
     """
     sliced = data
 
+    # 0. Lazy/memmap source: serve the navigator's whole-session view from the
+    # cheap precomputed strided overview (cli._build_nav_overview) instead of
+    # striding the dask array — which would read the entire file. Other views
+    # read only their (bounded) window straight from the memmap.
+    if request.view_type == "navigator":
+        _overview = data.attrs.get("_nav_overview")
+        if _overview is not None:
+            sliced = _overview
+
     # 1. Window by time + freq first (cheap, reduces data before processing).
     if request.time_range is not None and "time" in sliced.dims:
         t0 = float(request.time_range[0])
@@ -1055,6 +1102,38 @@ def apply_slice_request(
     if request.freq_range is not None and "freq" in sliced.dims:
         sliced = sliced.sel(freq=slice(float(request.freq_range[0]), float(request.freq_range[1])))
 
+    # 1a-lazy. A memory-mapped (lazy) recording must NEVER read more than a
+    # bounded window — a view whose effective window is the whole (or a huge
+    # slice of the) recording would materialise the entire file into RAM and
+    # OOM-kill the single worker. Cap the windowed element count here, BEFORE any
+    # read/cast/compute, and fail with a clean 400 ("zoom in") instead. The
+    # navigator was already swapped for its small overview above; normal bounded
+    # windows are far under the cap. (Complemented client-side by bounded zoom.)
+    if _is_lazy(data) and "time" in sliced.dims and int(sliced.size) > MAX_LAZY_WINDOW_CELLS:
+        raise ValueError(
+            f"window too large for a memory-mapped recording "
+            f"({int(sliced.size)} elements > {MAX_LAZY_WINDOW_CELLS}); zoom in"
+        )
+
+    # Materialise the (now bounded) windowed read of a raw int memmap as float32 —
+    # the eager path casts the whole tensor at load; a lazy/memmap source casts
+    # only this window, so every downstream reducer/encoder sees the float dtype
+    # it always has.
+    if _is_lazy(data) and np.issubdtype(sliced.dtype, np.integer):
+        sliced = sliced.astype(np.float32)
+
+    # 1b. Full-resolution safety cap. A downsample=NONE time view returns every
+    # raw sample in the window (full-rate path, LOD bypassed below). Bound the
+    # windowed sample count so the single-worker server can't be made to
+    # materialise/serialise an unbounded un-decimated payload.
+    if request.downsample == DownsampleMethod.NONE and "time" in sliced.dims:
+        window_n = int(sliced.sizes.get("time", 0))
+        if window_n > MAX_FULLRES_SAMPLES:
+            raise ValueError(
+                f"full-resolution window too large: {window_n} samples "
+                f"> {MAX_FULLRES_SAMPLES}; narrow the window"
+            )
+
     # 1a. LOD selection for Tier-0 time views (P2). When the windowed full-rate
     # sample count is much larger than the point budget, re-slice the SAME time
     # window from the coarsest precomputed level that still has >= 2x the budget
@@ -1064,6 +1143,7 @@ def apply_slice_request(
     # docs/design/perf-navigation-plan.md P2.
     if (
         lod_provider is not None
+        and request.downsample != DownsampleMethod.NONE
         and request.view_type in {"timeseries", "navigator"}
         and request.bandpass is None
         and request.max_points is not None
@@ -1539,16 +1619,25 @@ def apply_slice_request(
     return sliced
 
 
-def apply_processing(data: xr.DataArray, params: ProcessingParamsDTO) -> xr.DataArray:
+def apply_processing(
+    data: xr.DataArray,
+    params: ProcessingParamsDTO,
+    masked_ids: list[int] | None = None,
+) -> xr.DataArray:
     """Apply the cogpy processing pipeline to the raw tensor.
 
     Steps (fixed order matching cogpy v2.8):
     CMR → bandpass → notch → spatial median → z-score
+
+    ``masked_ids`` (flat channel ids) are NaN'd immediately before the spatial
+    median so masked/bad channels don't leak into their neighbours' smoothed
+    value. CMR/notch/bandpass deliberately still see the full grid (referencing
+    wants every channel); the masked cells are re-NaN'd downstream so their
+    filled value is discarded.
     """
     from cogpy.preprocess.filtering import (
         bandpassx,
         cmrx,
-        median_spatialx,
         notchesx,
         zscorex,
     )
@@ -1583,8 +1672,14 @@ def apply_processing(data: xr.DataArray, params: ProcessingParamsDTO) -> xr.Data
 
     if params.spatial_median:
         size = int(params.spatial_median_size)
+        # Exclude masked (bad) channels from the spatial smoothing: NaN them
+        # first so the median skips them — both the dense-grid footprint median
+        # and the k-NN graph (spatial_median_graph) are NaN-aware. The masked
+        # cells are re-NaN'd downstream, so their filled value is dropped.
+        if masked_ids:
+            out = _apply_channel_mask_nan(out, masked_ids)
         if "AP" in out.dims and "ML" in out.dims:
-            out = median_spatialx(out, size=size)
+            out = _spatial_median_grid(out, size=size)
         elif "channel" in out.dims:
             # Dense AP×ML lattice → reconstruct-and-smooth fast path; any other
             # geometry (planar x/y, sparse/non-rectangular AP/ML) → positions
@@ -1655,14 +1750,63 @@ def _compute_csd_depth(data: xr.DataArray) -> xr.DataArray:
     )
 
 
-def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
-    """Spatial median for (time, channel) arrays with AP/ML per-channel coords.
+def _grid_footprint_nanmedian(
+    arr: np.ndarray, *, size: int, ap_axis: int, ml_axis: int
+) -> np.ndarray:
+    """NaN-skipping ``size×size`` median over two axes, edge-replicated.
 
-    Reconstructs a dense (time, AP, ML) grid, applies median_spatialx,
-    then samples back at original (AP, ML) positions.
+    Vectorised stack-of-shifts: matches ``scipy.ndimage.median_filter``
+    (``mode='nearest'``, odd ``size``) when there are no NaNs, but ignores NaN
+    cells in each footprint. scipy's ``median_filter`` is NOT NaN-aware — a
+    single NaN (a masked/bad channel, or a sparse-lattice gap) propagates to
+    every neighbour in its footprint — so masked cells would otherwise leak.
+    """
+    r = int(size) // 2
+    pad = [(0, 0)] * arr.ndim
+    pad[ap_axis] = (r, r)
+    pad[ml_axis] = (r, r)
+    padded = np.pad(arr, pad, mode="edge")
+    n_ap = arr.shape[ap_axis]
+    n_ml = arr.shape[ml_axis]
+    windows = []
+    for d_ap in range(int(size)):
+        for d_ml in range(int(size)):
+            sl = [slice(None)] * arr.ndim
+            sl[ap_axis] = slice(d_ap, d_ap + n_ap)
+            sl[ml_axis] = slice(d_ml, d_ml + n_ml)
+            windows.append(padded[tuple(sl)])
+    stack = np.stack(windows, axis=0)
+    with warnings.catch_warnings():
+        # All-NaN footprint (every neighbour masked) → NaN, which is correct.
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return np.nanmedian(stack, axis=0)
+
+
+def _spatial_median_grid(grid: xr.DataArray, *, size: int) -> xr.DataArray:
+    """Spatial median over (AP, ML), NaN-aware so masked cells don't leak.
+
+    Fast path: cogpy's scipy-backed ``median_spatialx`` when the grid has no
+    NaN. When any cell is NaN (masked channel or sparse gap) it switches to the
+    vectorised NaN-skipping footprint median above, so a bad channel never
+    contaminates its neighbours' smoothed value.
     """
     from cogpy.preprocess.filtering import median_spatialx
 
+    arr = np.asarray(grid.values, dtype=np.float64)
+    if not np.isnan(arr).any():
+        return median_spatialx(grid, size=size)
+    out = _grid_footprint_nanmedian(
+        arr, size=int(size), ap_axis=grid.dims.index("AP"), ml_axis=grid.dims.index("ML")
+    )
+    return xr.DataArray(out, dims=grid.dims, coords=grid.coords, attrs=dict(grid.attrs))
+
+
+def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
+    """Spatial median for (time, channel) arrays with AP/ML per-channel coords.
+
+    Reconstructs a dense (time, AP, ML) grid, applies a NaN-aware spatial
+    median, then samples back at original (AP, ML) positions.
+    """
     sig = data.transpose("time", "channel")
     ap_vals = np.asarray(sig.coords["AP"].values)
     ml_vals = np.asarray(sig.coords["ML"].values)
@@ -1683,7 +1827,7 @@ def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
         coords={"time": sig.coords["time"].values, "AP": ap_u, "ML": ml_u},
         attrs=dict(sig.attrs),
     )
-    grid_f = median_spatialx(grid_x, size=size)
+    grid_f = _spatial_median_grid(grid_x, size=size)
     grid_arr = np.asarray(grid_f.values)
 
     out_vals = np.empty_like(vals)
@@ -1696,7 +1840,7 @@ def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
 
 
 def compute_channel_scale(
-    data: xr.DataArray, *, max_samples: int = 200_000
+    data: xr.DataArray, *, max_samples: int = 30_000
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Per-channel display center & scale, estimated ONCE over the full time axis.
 
@@ -1710,14 +1854,24 @@ def compute_channel_scale(
 
     Time is strided to at most ``max_samples`` samples: the percentiles of a
     (locally stationary) LFP channel are well estimated from a subsample, and
-    this caps the one-time cost regardless of tensor length.
+    this caps the one-time cost regardless of tensor length. ``max_samples`` is
+    deliberately modest (30 k ≈ tens of seconds of LFP) — robust percentiles are
+    stable well below that, and this is one of the two full-tensor passes on the
+    session-open critical path (ADR-0011 §0); a larger cap bought nothing but
+    seconds of cold-start latency.
     """
     if "time" not in data.dims:
         raise ValueError("compute_channel_scale requires a 'time' dimension")
     n_time = int(data.sizes["time"])
     if n_time > max_samples:
-        idx = np.unique(np.linspace(0, n_time - 1, max_samples).astype(int))
-        sub = data.isel(time=idx)
+        if _is_lazy(data):
+            # Lazy/memmap: a strided read pulls every dask chunk (≈ the whole
+            # file). A contiguous head reads only a couple of chunks and still
+            # gives a robust per-channel scale for (locally stationary) LFP.
+            sub = data.isel(time=slice(0, max_samples))
+        else:
+            idx = np.unique(np.linspace(0, n_time - 1, max_samples).astype(int))
+            sub = data.isel(time=idx)
     else:
         sub = data
     time_axis = list(sub.dims).index("time")
