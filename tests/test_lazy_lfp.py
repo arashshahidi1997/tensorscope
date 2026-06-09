@@ -87,6 +87,50 @@ def test_lazy_slices_serve_without_full_compute_or_pyramid() -> None:
         os.unlink(path)
 
 
+def test_lazy_tensor_shared_not_materialized_across_sessions() -> None:
+    """Per-session ``deepcopy(template_state)`` must SHARE a lazy/memmap tensor,
+    never clone it. ``copy.deepcopy`` of an ``np.memmap`` reads the whole file
+    into RAM (measured ~1.9 GB for a 1 GB recording), so cloning per session
+    would OOM non-``--pair`` mode. The buffer is read-only ⇒ sharing is safe.
+    """
+    from copy import deepcopy
+
+    tensor, path = _lazy_grid_tensor()
+    try:
+        state = create_server_state(tensor, tensor_name="signal")
+        src = state.app_state.tensors.get("signal").data
+        assert isinstance(src.data, np.memmap)
+
+        clone = deepcopy(state)
+        clone_src = clone.app_state.tensors.get("signal").data
+        # Same DataArray instance AND same backing memmap buffer — not a copy
+        # that materialised the file into RAM.
+        assert clone_src is src
+        assert clone_src.data is src.data
+        assert np.shares_memory(clone_src.data, src.data)
+    finally:
+        os.unlink(path)
+
+
+def test_eager_tensor_still_deep_copied_per_session() -> None:
+    """The lazy-sharing carve-out must NOT leak into ordinary in-RAM tensors:
+    an eager tensor is still independently deep-copied per session so writes in
+    one session can't bleed into another."""
+    from copy import deepcopy
+
+    eager = xr.DataArray(
+        np.zeros((100, 4), dtype="float32"),
+        dims=("time", "channel"),
+        coords={"time": np.arange(100) / FS, "channel": np.arange(4)},
+        attrs={"fs": FS},
+    )
+    state = create_server_state(eager, tensor_name="signal")
+    src = state.app_state.tensors.get("signal").data
+    clone_src = deepcopy(state).app_state.tensors.get("signal").data
+    assert clone_src is not src
+    assert not np.shares_memory(clone_src.data, src.data)
+
+
 def test_lazy_oversized_window_raises_instead_of_oom(monkeypatch) -> None:
     """A view whose window exceeds the lazy read cap must raise a clean error
     (→ HTTP 400) BEFORE reading/casting — never materialise the whole file and

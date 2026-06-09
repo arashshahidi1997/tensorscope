@@ -7,6 +7,7 @@ No UI dependencies — Pydantic is used for validation and API serialization.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +42,32 @@ class TensorNode:
     source: str | None = None
     transform: str = "signal"
     params: dict[str, Any] = field(default_factory=dict)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "TensorNode":
+        """Deep-copy lineage metadata but SHARE a lazy/memmap-backed tensor.
+
+        Per-session state is built via ``deepcopy(template_state)`` (see
+        ``server/session.py``). A large recording served as a raw ``np.memmap``
+        (Neuroscope2 model, marked ``attrs['_lazy_source']``) must NOT be cloned
+        per session: ``copy.deepcopy`` of an ``np.memmap`` reads the entire file
+        into RAM (measured ~1.9 GB for a 1 GB recording), so a non-``--pair``
+        session would OOM on creation. The underlying buffer is read-only \u2014 every
+        view slices a fresh window and never mutates the source in place \u2014 so all
+        sessions can safely share the SAME DataArray. Copy the lightweight fields
+        and share ``data`` by reference for lazy sources; eager (in-RAM) tensors
+        keep the normal deep copy so per-session isolation is unchanged.
+        """
+        data = self.data
+        is_lazy = bool(data.attrs.get("_lazy_source")) or getattr(data, "chunks", None) is not None
+        node = TensorNode(
+            name=self.name,
+            data=data if is_lazy else deepcopy(data, memo),
+            source=self.source,
+            transform=self.transform,
+            params=deepcopy(self.params, memo),
+        )
+        memo[id(self)] = node
+        return node
 
     def lineage_str(self) -> str:
         if self.source is None:
