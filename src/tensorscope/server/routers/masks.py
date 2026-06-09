@@ -1,8 +1,8 @@
 """Channel-mask endpoints.
 
 A *channel mask* is a per-tensor list of flat channel ids excluded from
-view reductions. For grid (AP, ML) tensors the id is ``ap_idx * n_ml +
-ml_idx``; for (channel,) tensors it's the channel index. The mask is
+view reductions. For grid tensors the id is ML-major ``ml_idx * n_ap +
+ap_idx``; for (channel,) tensors it's the channel index. The mask is
 honoured by ``apply_slice_request`` — masked cells become NaN before the
 view-specific reductions / FFTs run, so spatial means and per-freq
 baselines automatically skip them.

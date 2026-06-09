@@ -113,29 +113,29 @@ def test_plain_flat_accepted_channel_native() -> None:
 
 
 def test_to_channel_native_grid_lossless_and_regriddable() -> None:
-    """to_channel_native flattens a grid row-major (channel = ap*n_ml+ml) without
+    """to_channel_native flattens a grid ML-major (channel = ml*n_ap+ap) without
     losing data; the result classifies as 'grid' (dense lattice fast path) and
-    re-grids exactly via validate_and_normalize_grid (round-trip)."""
+    re-grids exactly via validate_and_normalize_grid (round-trip). See ADR-0012."""
     grid = _grid(n_time=20, n_ap=2, n_ml=3)
     cn = to_channel_native(grid)
     assert cn.dims == ("time", "channel")
     assert cn.sizes["channel"] == 6
-    # row-major channel order: channel = ap*n_ml + ml
-    np.testing.assert_array_equal(cn.coords["AP"].values, [0, 0, 0, 1, 1, 1])
-    np.testing.assert_array_equal(cn.coords["ML"].values, [0, 1, 2, 0, 1, 2])
-    # lossless: each channel equals its grid cell
-    g = grid.transpose("time", "AP", "ML").values
+    # ML-major channel order: channel = ml*n_ap + ap
+    np.testing.assert_array_equal(cn.coords["ML"].values, [0, 0, 1, 1, 2, 2])
+    np.testing.assert_array_equal(cn.coords["AP"].values, [0, 1, 0, 1, 0, 1])
+    # lossless: each channel equals its grid cell (canonical (time, ML, AP) order)
+    g = grid.transpose("time", "ML", "AP").values
     np.testing.assert_array_equal(cn.values, g.reshape(g.shape[0], -1))
     # still a dense lattice → grid fast path, and re-grids exactly
     assert geometry_kind(cn) == "grid"
     regridded = validate_and_normalize_grid(cn)
-    assert regridded.dims == ("time", "AP", "ML")
+    assert regridded.dims == ("time", "ML", "AP")
     np.testing.assert_array_equal(regridded.values, g)
     # positions derivable as (x, y) = (ML, AP) without a separate coord
     pos = resolve_positions(cn)
     assert pos is not None
-    np.testing.assert_array_equal(pos[:, 0], [0, 1, 2, 0, 1, 2])  # x = ML
-    np.testing.assert_array_equal(pos[:, 1], [0, 0, 0, 1, 1, 1])  # y = AP
+    np.testing.assert_array_equal(pos[:, 0], [0, 0, 1, 1, 2, 2])  # x = ML
+    np.testing.assert_array_equal(pos[:, 1], [0, 1, 0, 1, 0, 1])  # y = AP
 
 
 def test_to_channel_native_passthrough_and_reject() -> None:
@@ -147,12 +147,12 @@ def test_to_channel_native_passthrough_and_reject() -> None:
 
 
 def test_dense_flat_still_densifies_to_grid() -> None:
-    """Back-compat: a complete dense lattice is still reshaped to (time,AP,ML)."""
+    """Back-compat: a complete dense lattice is still reshaped to (time,ML,AP)."""
     flat = _flat(30, 4).assign_coords(
         AP=("channel", [0, 0, 1, 1]), ML=("channel", [0, 1, 0, 1]),
     )
     out = validate_and_normalize_grid(flat)
-    assert out.dims == ("time", "AP", "ML")
+    assert out.dims == ("time", "ML", "AP")
     assert out.sizes["AP"] == 2 and out.sizes["ML"] == 2
 
 

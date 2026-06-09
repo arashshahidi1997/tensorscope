@@ -12,7 +12,6 @@ import { useViewportStore } from "../../store/viewportStore";
 import { useChannelViewportShortcuts } from "./useChannelViewportShortcuts";
 import { CrosshairOverlay } from "./CrosshairOverlay";
 import { ColorScaleOverlay } from "./ColorBar";
-import { CoordReadout, fmtTime } from "./CoordReadout";
 import type { BrainstateIntervalDTO, EventRecordDTO } from "../../api/types";
 import type { SliceViewProps } from "./viewTypes";
 import { ChartToolbar } from "./ChartToolbar";
@@ -466,7 +465,7 @@ export function TimeseriesSliceView({
   // through ref state, the shortcut just trusts the store + computes
   // the clamp inside `scrollChannels` based on what we know at call time.
 
-  const { times, series, totalChannels, firstChannel, inferredNML } = useMemo(() => {
+  const { times, series, totalChannels, firstChannel, inferredNAP } = useMemo(() => {
     // When a band is active we replace the raw signal values with the
     // filtered series values aligned to the raw's per-channel mean offset.
     // The chart structure stays identical so no rebuild is needed when the
@@ -479,14 +478,15 @@ export function TimeseriesSliceView({
     // N_VISIBLE, so it can't tell us the total or the offset). Otherwise (grid /
     // small tensors that fetch everything) keep slicing the full set in-view.
     const total = channelWindow ? channelWindow.total : raw.series.length;
-    // Infer the grid's ML width from the channel keys. Only grid tensors carry
-    // `ap-…-ml-…` keys and those are NEVER channel-windowed (grid has no
-    // `channel` dim → the server ignores `channels`), so `raw.series` here holds
-    // the full grid and the inference stays correct.
-    let inferredNML = 0;
+    // Infer the grid's AP height from the channel keys (the ML-major flat-id
+    // multiplier, ADR-0012). Only grid tensors carry `ap-…-ml-…` keys and those
+    // are NEVER channel-windowed (grid has no `channel` dim → the server ignores
+    // `channels`), so `raw.series` here holds the full grid and the inference
+    // stays correct.
+    let inferredNAP = 0;
     for (const s of raw.series) {
-      const m = /^ap-\d+-ml-(\d+)$/.exec(s.key);
-      if (m) inferredNML = Math.max(inferredNML, Number(m[1]) + 1);
+      const m = /^ap-(\d+)-ml-\d+$/.exec(s.key);
+      if (m) inferredNAP = Math.max(inferredNAP, Number(m[1]) + 1);
     }
     const maxStart = Math.max(0, total - N_VISIBLE);
     const start = channelWindow ? channelWindow.start : Math.min(maxStart, Math.max(0, tsFirstChannel));
@@ -508,7 +508,7 @@ export function TimeseriesSliceView({
         series: replaced,
         totalChannels: total,
         firstChannel: start,
-        inferredNML,
+        inferredNAP,
       };
     }
     return {
@@ -516,7 +516,7 @@ export function TimeseriesSliceView({
       series: cap,
       totalChannels: total,
       firstChannel: start,
-      inferredNML,
+      inferredNAP,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total]);
@@ -534,9 +534,9 @@ export function TimeseriesSliceView({
     if (!probeLayout || probeLayout.electrodes.length === 0) {
       return null;
     }
-    // `inferredNML` comes from the full channel set (see data-pipeline memo)
-    // so flat ids match the backend regardless of viewport scroll position.
-    const resolver = buildRegionResolver(probeLayout, inferredNML);
+    // `inferredNAP` comes from the full channel set (see data-pipeline memo)
+    // so ML-major flat ids match the backend regardless of viewport scroll position.
+    const resolver = buildRegionResolver(probeLayout, inferredNAP);
     if (resolver.isEmpty) return null;
     return series.map((s) => {
       const chMatch = /^ch-(\d+)$/.exec(s.key);
@@ -544,13 +544,14 @@ export function TimeseriesSliceView({
         return resolver.regionByChannel.get(Number(chMatch[1])) ?? null;
       }
       const gridMatch = /^ap-(\d+)-ml-(\d+)$/.exec(s.key);
-      if (gridMatch && inferredNML > 0) {
-        const flat = Number(gridMatch[1]) * inferredNML + Number(gridMatch[2]);
+      if (gridMatch && inferredNAP > 0) {
+        // ML-major flat id = ml*nAP + ap (ADR-0012).
+        const flat = Number(gridMatch[2]) * inferredNAP + Number(gridMatch[1]);
         return resolver.regionByFlatId.get(flat) ?? null;
       }
       return null;
     });
-  }, [probeLayout, series, inferredNML]);
+  }, [probeLayout, series, inferredNAP]);
   const regionTagsRef = useRef<Array<string | null> | null>(regionTags);
   useEffect(() => { regionTagsRef.current = regionTags; });
 
@@ -1296,7 +1297,6 @@ export function TimeseriesSliceView({
         {isRaster && rasterRange && (
           <ColorScaleOverlay colormap="viridis" min={rasterRange[0]} max={rasterRange[1]} label="amp" />
         )}
-        {selection && <CoordReadout text={fmtTime(selection.time)} />}
         {eventsByStream && eventsByStream.size > 0 && streamColors && (
           <div
             className="ts-event-legend"

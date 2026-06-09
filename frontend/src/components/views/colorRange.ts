@@ -12,12 +12,13 @@
 type Cell = { ap: number; ml: number; value: number };
 
 /**
- * [min, max] over cells whose flat id (`ap * nML + ml`, matching the mask key)
- * is NOT masked. Falls back to all finite values when none survive.
+ * [min, max] over cells whose flat id (`ml * nAP + ap`, ML-major — matching the
+ * mask key, ADR-0012) is NOT masked. Falls back to all finite values when none
+ * survive.
  */
 export function unmaskedCellRange(
   cells: Cell[],
-  nML: number,
+  nAP: number,
   maskedSet?: Set<number> | null,
 ): [number, number] {
   let min = Infinity;
@@ -25,7 +26,7 @@ export function unmaskedCellRange(
   let n = 0;
   for (const c of cells) {
     if (!Number.isFinite(c.value)) continue;
-    if (maskedSet && maskedSet.has(c.ap * nML + c.ml)) continue;
+    if (maskedSet && maskedSet.has(c.ml * nAP + c.ap)) continue;
     n += 1;
     if (c.value < min) min = c.value;
     if (c.value > max) max = c.value;

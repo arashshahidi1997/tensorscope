@@ -70,13 +70,14 @@ export function PropagationView({
 
   if (rawCells.length > 0) {
     const nML = Math.max(...rawCells.map((c) => c.ml)) + 1;
+    const nAP = Math.max(...rawCells.map((c) => c.ap)) + 1;
     nMLRef.current = nML;
-    nAPRef.current = Math.max(...rawCells.map((c) => c.ap)) + 1;
+    nAPRef.current = nAP;
     // Per-frame color range excludes masked channels (globalMin/Max still
     // override it when a multi-frame view locks the scale).
-    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nML, maskedSet);
+    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nAP, maskedSet);
     cellsRef.current = rawCells.map((c) => ({
-      id: c.ap * nML + c.ml,
+      id: c.ml * nAP + c.ap,  // ML-major (ADR-0012)
       apIdx: c.ap,
       mlIdx: c.ml,
       value: c.value,
@@ -177,9 +178,9 @@ export function PropagationView({
       const y = e.clientY - rect.top;
       const id = rendererRef.current.hitTest(x, y);
       if (id === null) return;
-      const nML = nMLRef.current;
-      const apIdx = Math.floor(id / nML);
-      const mlIdx = id % nML;
+      const nAP = nAPRef.current;
+      const mlIdx = Math.floor(id / nAP);  // ML-major: id = ml*nAP + ap (ADR-0012)
+      const apIdx = id % nAP;
       onSelectCell?.(apIdx, mlIdx);
     },
     [onSelectCell],

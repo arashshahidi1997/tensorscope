@@ -27,6 +27,7 @@ Related docs:
 - [ADR-0009: Navigation Ownership (client-authoritative, stateless slicer, async pairing projection)](./0009-navigation-ownership.md) — _Proposed_
 - [ADR-0010: Channel-Native Canonical Geometry (positions, not a forced AP×ML grid)](./0010-channel-native-canonical-geometry.md) — _Accepted (Phase 1)_
 - [ADR-0011: Bounded-Zoom On-Demand Slicing (cap zoom-out + channel-window; drop the LOD pyramid)](./0011-bounded-zoom-on-demand-slicing.md) — _Proposed_
+- [ADR-0012: ML-major grid flatten convention (channel = ml·n_ap + ap, canonical (time, ML, AP))](./0012-ml-major-grid-flatten-convention.md) — _Accepted_
 
 ## Status guidance
 

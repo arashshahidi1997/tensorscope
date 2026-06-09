@@ -20,15 +20,15 @@ describe("buildRegionResolver", () => {
         { region: "S1", channel_id: 3, ap: 1, ml: 1, label: "ch3" },
       ],
     };
-    const r = buildRegionResolver(layout, 2);
+    const r = buildRegionResolver(layout, 2); // nAP = 2
     expect(r.isEmpty).toBe(false);
     expect(r.regionByChannel.get(0)).toBe("M2");
     expect(r.regionByChannel.get(3)).toBe("S1");
-    // Flat id = ap*nML + ml
-    expect(r.regionByFlatId.get(0)).toBe("M2"); // (0,0)
-    expect(r.regionByFlatId.get(1)).toBe("M2"); // (0,1)
-    expect(r.regionByFlatId.get(2)).toBe("S1"); // (1,0)
-    expect(r.regionByFlatId.get(3)).toBe("S1"); // (1,1)
+    // ML-major flat id = ml*nAP + ap (ADR-0012)
+    expect(r.regionByFlatId.get(0)).toBe("M2"); // (ap0,ml0)
+    expect(r.regionByFlatId.get(1)).toBe("S1"); // (ap1,ml0)
+    expect(r.regionByFlatId.get(2)).toBe("M2"); // (ap0,ml1)
+    expect(r.regionByFlatId.get(3)).toBe("S1"); // (ap1,ml1)
   });
 
   it("assigns a distinct palette color per region in insertion order", () => {

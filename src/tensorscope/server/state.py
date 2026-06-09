@@ -138,7 +138,7 @@ class ServerState:
     # alongside the LOD ladder. Initialized in __post_init__ for deepcopy isolation.
     _channel_scale_cache: dict = None  # type: ignore[assignment]
     _subscribers: list[_Subscriber] = field(default_factory=list)
-    # Per-tensor channel masks (flat channel ids: ap*n_ml+ml for grid, or channel idx).
+    # Per-tensor channel masks (flat channel ids: ml*n_ap+ap for grid, or channel idx).
     # Stored as sorted lists rather than sets so deepcopy + JSON round-trip is stable.
     channel_masks: dict[str, list[int]] = field(default_factory=dict)
     # Status from the last processing attempt — surfaced via slice meta so the
@@ -991,27 +991,38 @@ def _apply_bandpass_to_slice(
 def _apply_channel_mask_nan(data: xr.DataArray, masked_ids: list[int]) -> xr.DataArray:
     """Set masked cells to NaN in a tensor with (AP, ML) or (channel,) dims.
 
-    For grid tensors the flat id is ``ap_idx * n_ml + ml_idx``. The mask is
-    broadcast across all leading dims (time, freq, …) so a single (ap, ml)
-    pair gets NaN'd everywhere it appears. Non-spatial tensors pass through.
+    For grid tensors the flat id is ML-major — ``channel = ml_idx * n_ap + ap_idx``
+    — the natural C-order index of the canonical ``(…, ML, AP)`` layout that cogpy
+    serves (see ADR-0012 / `core.schema`). The mask is broadcast across all
+    leading dims (time, freq, …) so a single (ap, ml) pair gets NaN'd everywhere
+    it appears. The (ML, AP) mask is placed onto the data's real axes **by label**
+    so this is robust to dim order (served grids are ``(time, ML, AP)``; some
+    tensors may carry ``(…, AP, ML)``) — a positional reshape would scramble
+    AP↔ML when the order differs. Non-spatial tensors pass through.
     """
     if not masked_ids:
         return data
     if "AP" in data.dims and "ML" in data.dims:
         n_ap = int(data.sizes["AP"])
         n_ml = int(data.sizes["ML"])
-        mask_grid = np.zeros((n_ap, n_ml), dtype=bool)
+        # ML-major: decode fid → (ml, ap); build the mask in (ML, AP) order.
+        mask_ml_ap = np.zeros((n_ml, n_ap), dtype=bool)
         for fid in masked_ids:
-            ap, ml = divmod(int(fid), n_ml)
-            if 0 <= ap < n_ap and 0 <= ml < n_ml:
-                mask_grid[ap, ml] = True
-        if not mask_grid.any():
+            ml, ap = divmod(int(fid), n_ap)
+            if 0 <= ml < n_ml and 0 <= ap < n_ap:
+                mask_ml_ap[ml, ap] = True
+        if not mask_ml_ap.any():
             return data
         arr = np.asarray(data.values, dtype=np.float64)
+        ml_axis = data.dims.index("ML")
+        ap_axis = data.dims.index("AP")
+        # Orient the 2-D mask so its axis 0 lands on the lower-indexed of the two
+        # spatial axes, then reshape into a broadcastable shape on those axes.
+        m = mask_ml_ap if ml_axis < ap_axis else mask_ml_ap.T
         broadcast_shape = [1] * arr.ndim
-        broadcast_shape[data.dims.index("AP")] = n_ap
-        broadcast_shape[data.dims.index("ML")] = n_ml
-        arr = np.where(mask_grid.reshape(broadcast_shape), np.nan, arr)
+        broadcast_shape[min(ml_axis, ap_axis)] = m.shape[0]
+        broadcast_shape[max(ml_axis, ap_axis)] = m.shape[1]
+        arr = np.where(m.reshape(broadcast_shape), np.nan, arr)
         return xr.DataArray(arr, dims=data.dims, coords=data.coords, attrs=data.attrs)
     if "channel" in data.dims:
         n_ch = int(data.sizes["channel"])
@@ -1054,7 +1065,7 @@ def apply_slice_request(
     channel/AP/ML selection so that CMR and spatial filters see the full array.
 
     ``masked_ids`` is a flat-channel-id list of cells to exclude. For grid
-    (AP, ML) tensors the id is ``ap_idx * n_ml + ml_idx``; for (channel,)
+    tensors the id is ML-major ``ml_idx * n_ap + ap_idx``; for (channel,)
     tensors it's the channel index. The mask is applied AFTER processing
     (so CMR/notch/etc. still see the full grid) but is honoured by the
     downstream FFT and reduction paths via NaN substitution.
@@ -1494,12 +1505,20 @@ def apply_slice_request(
             # as the same depth×time image as depth_map (ADR-0010 Phase 3).
             sliced = _compute_csd_depth(sliced)
         if "AP" in sliced.dims and "ML" in sliced.dims:
-            # Row-major flatten to a plain (channel,) axis. `.stack` makes a
-            # MultiIndex channel coord which doesn't serialize cleanly, so drop
-            # it and re-key channel to a 0..N integer index (channel = ap*n_ml+ml).
-            stacked = sliced.transpose("time", "AP", "ML").stack(channel=("AP", "ML"))
-            stacked = stacked.drop_vars(["channel", "AP", "ML"], errors="ignore")
-            sliced = stacked.assign_coords(channel=np.arange(stacked.sizes["channel"]))
+            # Flatten the dense grid to a plain (channel,) axis with numpy — a
+            # `.stack` builds a MultiIndex channel coord that doesn't serialize
+            # cleanly and is slower. Canonical ML-major order: channel =
+            # ml*n_ap + ap, the natural C-order of (time, ML, AP). See ADR-0012.
+            g = sliced.transpose("time", "ML", "AP")
+            n_ml = int(g.sizes["ML"])
+            n_ap = int(g.sizes["AP"])
+            vals = np.asarray(g.values).reshape(int(g.sizes["time"]), n_ml * n_ap)
+            sliced = xr.DataArray(
+                vals,
+                dims=("time", "channel"),
+                coords={"time": g.coords["time"].values, "channel": np.arange(n_ml * n_ap)},
+                attrs=dict(g.attrs),
+            )
         if "channel" not in sliced.dims:
             raise ValueError(
                 "raster requires a (time, channel) or (time, AP, ML) tensor; "

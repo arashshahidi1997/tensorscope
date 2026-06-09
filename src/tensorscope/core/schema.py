@@ -13,7 +13,9 @@ lattices (regular ECoG), NOT a storage requirement:
 - ``validate_and_normalize_grid`` reshapes flat data to ``(time, AP, ML)`` ONLY
   when it tiles a complete lattice; otherwise it stays channel-native.
 - ``to_channel_native(da)`` losslessly demotes a grid to the canonical form.
-- Row-major lattice flattening convention: ``channel = ap * n_ml + ml``.
+- Canonical ML-major flattening convention: ``channel = ml * n_ap + ap``
+  (the natural C-order of the ``(time, ML, AP)`` layout; ML = display columns,
+  AP = rows). See ADR-0012.
 
 See ADR-0010 and the TensorScope design principles (§4.3, §4.4).
 """
@@ -136,10 +138,11 @@ def validate_and_normalize_grid(data: xr.DataArray) -> xr.DataArray:
     """
     Validate and normalize iEEG grid data to canonical schema.
 
-    Canonical schema: (time, AP, ML)
+    Canonical schema: (time, ML, AP) — ML major (display columns), AP minor
+    (rows), matching cogpy's native iEEG grid layout (ADR-0012).
     - time: strictly monotonically increasing
-    - AP: integer indices (0..n_ap-1)
     - ML: integer indices (0..n_ml-1)
+    - AP: integer indices (0..n_ap-1)
 
     Accepted inputs:
     - Grid form with dims containing {'time','AP','ML'} in any order.
@@ -153,7 +156,7 @@ def validate_and_normalize_grid(data: xr.DataArray) -> xr.DataArray:
     Returns
     -------
     xr.DataArray
-        Normalized data with dims ('time','AP','ML')
+        Normalized data with dims ('time','ML','AP')
 
     Raises
     ------
@@ -166,8 +169,8 @@ def validate_and_normalize_grid(data: xr.DataArray) -> xr.DataArray:
     dims = set(data.dims)
     if {"time", "AP", "ML"}.issubset(dims):
         out = data
-        if out.dims != ("time", "AP", "ML"):
-            out = out.transpose("time", "AP", "ML")
+        if out.dims != ("time", "ML", "AP"):
+            out = out.transpose("time", "ML", "AP")
     elif {"time", "channel"}.issubset(dims):
         flat = data.transpose("time", "channel")
         n_ch = int(flat.sizes["channel"])
@@ -197,24 +200,24 @@ def validate_and_normalize_grid(data: xr.DataArray) -> xr.DataArray:
         ml_to_i = {v: i for i, v in enumerate(ml_u)}
 
         t_len = int(flat.sizes["time"])
-        grid = np.full((t_len, n_ap, n_ml), np.nan, dtype=np.float64)
+        grid = np.full((t_len, n_ml, n_ap), np.nan, dtype=np.float64)
         vals = np.asarray(flat.values)
         for ch in range(n_ch):
             ai = ap_to_i[ap_vals[ch]]
             mi = ml_to_i[ml_vals[ch]]
-            grid[:, ai, mi] = vals[:, ch]
+            grid[:, mi, ai] = vals[:, ch]
         if np.isnan(grid).any():
             raise SchemaError("Flat data is missing one or more (AP, ML) locations required for a dense grid.")
 
         out = xr.DataArray(
             grid,
-            dims=("time", "AP", "ML"),
+            dims=("time", "ML", "AP"),
             coords={
                 "time": flat["time"].values,
-                "AP": np.arange(n_ap),
                 "ML": np.arange(n_ml),
-                "AP_src": ("AP", ap_u),
+                "AP": np.arange(n_ap),
                 "ML_src": ("ML", ml_u),
+                "AP_src": ("AP", ap_u),
             },
             attrs=dict(flat.attrs),
             name=flat.name,
@@ -250,54 +253,63 @@ def validate_and_normalize_grid(data: xr.DataArray) -> xr.DataArray:
 
 def flatten_grid_to_channels(data: xr.DataArray) -> xr.DataArray:
     """
-    Flatten (time, AP, ML) to (time, channel) using row-major order.
+    Flatten a grid to (time, channel) using the canonical ML-major order.
 
     Flattening convention (MANDATORY):
-        channel = ap * n_ml + ml
+        channel = ml * n_ap + ap
+
+    This is the natural C-order index of the canonical ``(time, ML, AP)`` layout
+    that cogpy's ``ieeg_io`` serves (ML the major/outer spatial axis = display
+    columns, AP the minor/inner = rows). Done with numpy (no ``.stack`` — a
+    MultiIndex channel coord doesn't serialize cleanly and is slower). See
+    ADR-0012.
 
     Parameters
     ----------
     data : xr.DataArray
-        Grid data with dims (time, AP, ML)
+        Grid data with dims containing {'time','ML','AP'} in any order.
 
     Returns
     -------
     xr.DataArray
-        Flat data with dims (time, channel) and AP(channel), ML(channel) coords.
+        Flat data with dims (time, channel) and ML(channel), AP(channel) coords.
     """
     if not isinstance(data, xr.DataArray):
         raise SchemaError(f"data must be an xarray.DataArray, got {type(data)!r}")
-    if data.dims != ("time", "AP", "ML"):
-        raise SchemaError(f"Expected dims (time, AP, ML), got {data.dims}")
+    if not {"time", "ML", "AP"}.issubset(set(str(d) for d in data.dims)):
+        raise SchemaError(f"Expected dims to include (time, ML, AP), got {data.dims}")
 
-    flat = data.stack(channel=("AP", "ML"))
-
-    n_ml = int(data.sizes["ML"])
-    ap_vals = np.asarray(flat.coords["AP"].values)
-    ml_vals = np.asarray(flat.coords["ML"].values)
-
-    expected = ap_vals * n_ml + ml_vals
-    actual = np.arange(int(flat.sizes["channel"]))
-    if not np.array_equal(expected, actual):
-        raise SchemaError(
-            "Flattening produced incorrect channel order. "
-            "This should never happen - please file a bug report."
-        )
-
-    return flat
+    g = data.transpose("time", "ML", "AP")
+    n_ap = int(g.sizes["AP"])
+    n_ml = int(g.sizes["ML"])
+    ml_coord = np.asarray(g.coords["ML"].values) if "ML" in g.coords else np.arange(n_ml)
+    ap_coord = np.asarray(g.coords["AP"].values) if "AP" in g.coords else np.arange(n_ap)
+    vals = np.asarray(g.values).reshape(int(g.sizes["time"]), n_ml * n_ap)
+    return xr.DataArray(
+        vals,
+        dims=("time", "channel"),
+        coords={
+            "time": g.coords["time"].values,
+            "channel": np.arange(n_ml * n_ap),
+            "ML": ("channel", np.repeat(ml_coord, n_ap)),
+            "AP": ("channel", np.tile(ap_coord, n_ml)),
+        },
+        attrs=dict(g.attrs),
+        name=g.name,
+    )
 
 
 def to_channel_native(data: xr.DataArray) -> xr.DataArray:
     """Demote a spatial tensor to the canonical channel-native form (lossless).
 
-    ``(time, AP, ML)`` grid → ``(time, channel)`` in row-major order
-    (``channel = ap*n_ml + ml``), carrying plain per-channel ``AP``/``ML`` coords
+    Grid → ``(time, channel)`` in canonical ML-major order
+    (``channel = ml*n_ap + ap``), carrying plain per-channel ``ML``/``AP`` coords
     (an integer ``channel`` index, NOT a MultiIndex — so it serialises cleanly).
     A dense lattice is still detected as the grid fast path by
     :func:`geometry_kind` and can be re-gridded with
     :func:`validate_and_normalize_grid`; position-based spatial ops read
     ``(x, y) = (ML, AP)`` via ``core.geometry.resolve_positions``.
-    Already-channel-native input is returned unchanged. See ADR-0010.
+    Already-channel-native input is returned unchanged. See ADR-0010 / ADR-0012.
     """
     if not isinstance(data, xr.DataArray):
         raise SchemaError(f"data must be an xarray.DataArray, got {type(data)!r}")
@@ -305,24 +317,7 @@ def to_channel_native(data: xr.DataArray) -> xr.DataArray:
     if "channel" in dims and "AP" not in dims and "ML" not in dims:
         return data
     if {"time", "AP", "ML"}.issubset(dims):
-        g = data.transpose("time", "AP", "ML")
-        n_ap = int(g.sizes["AP"])
-        n_ml = int(g.sizes["ML"])
-        ap_coord = np.asarray(g.coords["AP"].values) if "AP" in g.coords else np.arange(n_ap)
-        ml_coord = np.asarray(g.coords["ML"].values) if "ML" in g.coords else np.arange(n_ml)
-        vals = np.asarray(g.values).reshape(int(g.sizes["time"]), n_ap * n_ml)
-        return xr.DataArray(
-            vals,
-            dims=("time", "channel"),
-            coords={
-                "time": g.coords["time"].values,
-                "channel": np.arange(n_ap * n_ml),
-                "AP": ("channel", np.repeat(ap_coord, n_ml)),
-                "ML": ("channel", np.tile(ml_coord, n_ap)),
-            },
-            attrs=dict(g.attrs),
-            name=g.name,
-        )
+        return flatten_grid_to_channels(data)
     raise SchemaError(
         f"to_channel_native expects (time, AP, ML) or (time, channel); got {tuple(data.dims)}"
     )

@@ -52,7 +52,7 @@ class ViewportDTO(BaseModel):
 class MaskStateDTO(BaseModel):
     """Per-tensor channel mask: flat ids of channels excluded from views.
 
-    For grid (AP, ML) tensors, ``masked_ids[i] = ap_idx * n_ml + ml_idx``.
+    For grid tensors, ``masked_ids[i] = ml_idx * n_ap + ap_idx`` (ML-major).
     For (channel,) tensors, ``masked_ids[i]`` is the channel index.
     Empty list means "no channels masked, everything visible".
     """

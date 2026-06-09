@@ -69,7 +69,7 @@ export type SpatialRenderOptions = {
    */
   squareCells?: boolean;
   /**
-   * G7: per-cell region annotation. Keyed by flat id (apIdx * nML + mlIdx).
+   * G7: per-cell region annotation. Keyed by ML-major flat id (mlIdx * nAP + apIdx, ADR-0012).
    * When present, the renderer draws a small region-coloured corner tab on
    * each annotated cell. Cells without an entry render unchanged.
    */

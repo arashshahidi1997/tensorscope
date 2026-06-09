@@ -7,7 +7,6 @@ import { useMaskStore } from "../../store/maskStore";
 import { ChannelGridRenderer } from "./ChannelGridRenderer";
 import { ScatterMapView } from "./ScatterMapView";
 import { ColorBar } from "./ColorBar";
-import { CoordReadout, joinCoords } from "./CoordReadout";
 import { unmaskedCellRange } from "./colorRange";
 import type { SpatialCellWithId } from "./SpatialRenderer";
 
@@ -60,12 +59,13 @@ export function PSDSpatialView({ v2, selectedFreq, onSelectFreq, onSelectCell, t
 
   if (rawCells.length > 0) {
     const nML = Math.max(...rawCells.map((c) => c.ml)) + 1;
+    const nAP = Math.max(...rawCells.map((c) => c.ap)) + 1;
     nMLRef.current = nML;
-    nAPRef.current = Math.max(...rawCells.map((c) => c.ap)) + 1;
+    nAPRef.current = nAP;
     // Color range excludes masked channels (a bad channel must not skew it).
-    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nML, maskedSet);
+    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nAP, maskedSet);
     cellsRef.current = rawCells.map((c) => ({
-      id: c.ap * nML + c.ml,
+      id: c.ml * nAP + c.ap,  // ML-major (ADR-0012)
       apIdx: c.ap,
       mlIdx: c.ml,
       value: c.value,
@@ -146,9 +146,9 @@ export function PSDSpatialView({ v2, selectedFreq, onSelectFreq, onSelectCell, t
       const y = e.clientY - rect.top;
       const id = rendererRef.current.hitTest(x, y);
       if (id === null) return;
-      const nML = nMLRef.current;
-      const apIdx = Math.floor(id / nML);
-      const mlIdx = id % nML;
+      const nAP = nAPRef.current;
+      const mlIdx = Math.floor(id / nAP);  // ML-major: id = ml*nAP + ap (ADR-0012)
+      const apIdx = id % nAP;
       onSelectCell?.(apIdx, mlIdx);
     },
     [onSelectCell],
@@ -188,22 +188,6 @@ export function PSDSpatialView({ v2, selectedFreq, onSelectFreq, onSelectCell, t
       <div className="axis-y-label">AP</div>
       <div className="axis-y-ticks" />
       <div className="axis-canvas-area" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-        {(() => {
-          const nML = nMLRef.current || 1;
-          const hovering = storeHovered != null;
-          const ap = hovering ? Math.floor(storeHovered! / nML) : null;
-          const ml = hovering ? storeHovered! % nML : null;
-          return (
-            <CoordReadout
-              muted={!hovering}
-              text={joinCoords([
-                ap != null ? `AP ${ap}` : null,
-                ml != null ? `ML ${ml}` : null,
-                Number.isFinite(selectedFreq) && selectedFreq > 0 ? `${selectedFreq.toFixed(1)} Hz` : null,
-              ])}
-            />
-          );
-        })()}
         <div
           ref={containerRef}
           style={{

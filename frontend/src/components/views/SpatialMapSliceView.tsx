@@ -7,7 +7,6 @@ import { useSelectionStore } from "../../store/selectionStore";
 import { useMaskStore } from "../../store/maskStore";
 import { ChannelGridRenderer } from "./ChannelGridRenderer";
 import { ColorBar } from "./ColorBar";
-import { CoordReadout, joinCoords } from "./CoordReadout";
 import { unmaskedCellRange } from "./colorRange";
 import type { SpatialCellWithId } from "./SpatialRenderer";
 import type { SliceViewProps } from "./viewTypes";
@@ -79,13 +78,14 @@ export function SpatialMapSliceView({
 
   if (rawCells.length > 0) {
     const nML = Math.max(...rawCells.map((c) => c.ml)) + 1;
+    const nAP = Math.max(...rawCells.map((c) => c.ap)) + 1;
     nMLRef.current = nML;
-    nAPRef.current = Math.max(...rawCells.map((c) => c.ap)) + 1;
+    nAPRef.current = nAP;
     // Color range excludes masked channels so a bad channel doesn't wash out
     // the colormap for the rest.
-    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nML, maskedSet);
+    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nAP, maskedSet);
     cellsRef.current = rawCells.map((c) => ({
-      id: c.ap * nML + c.ml,
+      id: c.ml * nAP + c.ap,  // ML-major (ADR-0012)
       apIdx: c.ap,
       mlIdx: c.ml,
       value: c.value,
@@ -96,11 +96,11 @@ export function SpatialMapSliceView({
     nMLRef.current = 0;
   }
 
-  // Resolve the probe layout against the current grid width. Memoising
-  // here avoids rebuilding the Map on hover-only renders.
+  // Resolve the probe layout against the current grid height (nAP — the ML-major
+  // flat-id multiplier). Memoising here avoids rebuilding the Map on hover-only renders.
   const regionResolver = useMemo(
-    () => buildRegionResolver(probeLayout, nMLRef.current),
-    [probeLayout, nMLRef.current],
+    () => buildRegionResolver(probeLayout, nAPRef.current),
+    [probeLayout, nAPRef.current],
   );
 
   // Initialize renderer when canvas mounts, and handle resize via ResizeObserver.
@@ -181,10 +181,10 @@ export function SpatialMapSliceView({
       const y = e.clientY - rect.top;
       const id = rendererRef.current.hitTest(x, y);
       if (id === null) return;
-      // Recover (apIdx, mlIdx) from id.
-      const nML = nMLRef.current;
-      const apIdx = Math.floor(id / nML);
-      const mlIdx = id % nML;
+      // Recover (apIdx, mlIdx) from the ML-major id (id = ml*nAP + ap). ADR-0012.
+      const nAP = nAPRef.current;
+      const mlIdx = Math.floor(id / nAP);
+      const apIdx = id % nAP;
       onSelectCell?.(apIdx, mlIdx);
     },
     [onSelectCell],
@@ -230,19 +230,6 @@ export function SpatialMapSliceView({
       <div className="axis-y-label">AP</div>
       <div className="axis-y-ticks" />
       <div className="axis-canvas-area" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-        {(() => {
-          const hovAp = storeHovered != null ? Math.floor(storeHovered / nML) : null;
-          const hovMl = storeHovered != null ? storeHovered % nML : null;
-          const hovering = storeHovered != null;
-          const ap = hovering ? hovAp : selection.ap;
-          const ml = hovering ? hovMl : selection.ml;
-          return (
-            <CoordReadout
-              muted={!hovering}
-              text={joinCoords([ap != null ? `AP ${ap}` : null, ml != null ? `ML ${ml}` : null])}
-            />
-          );
-        })()}
         <div
           ref={containerRef}
           style={{

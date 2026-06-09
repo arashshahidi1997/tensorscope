@@ -39,37 +39,39 @@ describe("toggleId", () => {
 });
 
 describe("toggleRow", () => {
+  // ML-major flat id = ml*nAP + ap (ADR-0012). toggleRow(tensor, apIdx, nAP, nML).
   it("masks the entire AP row when no cells in it are masked", () => {
-    // 4×4 grid, ap=2, nML=4 → row ids = [8, 9, 10, 11]
-    getStore().toggleRow("lfp", 2, 4);
-    expect(getStore().masks.lfp).toEqual([8, 9, 10, 11]);
+    // 4×4 grid, ap=2 → row ids = {ml*nAP + 2} = [2, 6, 10, 14]
+    getStore().toggleRow("lfp", 2, 4, 4);
+    expect(getStore().masks.lfp).toEqual([2, 6, 10, 14]);
   });
 
   it("unmasks the entire AP row when all cells are already masked", () => {
-    getStore().toggleRow("lfp", 1, 4); // ids = [4,5,6,7]
-    expect(getStore().masks.lfp).toEqual([4, 5, 6, 7]);
-    getStore().toggleRow("lfp", 1, 4);
+    getStore().toggleRow("lfp", 1, 4, 4); // ids = [1,5,9,13]
+    expect(getStore().masks.lfp).toEqual([1, 5, 9, 13]);
+    getStore().toggleRow("lfp", 1, 4, 4);
     expect("lfp" in getStore().masks).toBe(false);
   });
 
   it("masks the rest of the row if it's only partially masked", () => {
-    getStore().setMask("lfp", [4]); // partial: only (ap=1, ml=0) masked
-    getStore().toggleRow("lfp", 1, 4);
-    expect(getStore().masks.lfp).toEqual([4, 5, 6, 7]);
+    getStore().setMask("lfp", [1]); // partial: only (ap=1, ml=0) masked → id 0*4+1=1
+    getStore().toggleRow("lfp", 1, 4, 4);
+    expect(getStore().masks.lfp).toEqual([1, 5, 9, 13]);
   });
 });
 
 describe("toggleCol", () => {
+  // toggleCol(tensor, mlIdx, nAP); ML-major col ids = {ml*nAP + ap}.
   it("masks the entire ML column when no cells in it are masked", () => {
-    // 4×4 grid, ml=2, nAP=4 → col ids = [2, 6, 10, 14]
-    getStore().toggleCol("lfp", 2, 4, 4);
-    expect(getStore().masks.lfp).toEqual([2, 6, 10, 14]);
+    // 4×4 grid, ml=2 → col ids = {2*nAP + ap} = [8, 9, 10, 11]
+    getStore().toggleCol("lfp", 2, 4);
+    expect(getStore().masks.lfp).toEqual([8, 9, 10, 11]);
   });
 
   it("unmasks the entire ML column when all cells are already masked", () => {
-    getStore().toggleCol("lfp", 0, 4, 4); // ids = [0,4,8,12]
-    expect(getStore().masks.lfp).toEqual([0, 4, 8, 12]);
-    getStore().toggleCol("lfp", 0, 4, 4);
+    getStore().toggleCol("lfp", 0, 4); // ids = [0,1,2,3]
+    expect(getStore().masks.lfp).toEqual([0, 1, 2, 3]);
+    getStore().toggleCol("lfp", 0, 4);
     expect("lfp" in getStore().masks).toBe(false);
   });
 });

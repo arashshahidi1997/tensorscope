@@ -92,7 +92,7 @@ export function MaskPanel({ tensorName, nAP, nML }: MaskPanelProps) {
     const cells = [];
     for (let ap = 0; ap < nAP; ap++) {
       for (let ml = 0; ml < nML; ml++) {
-        cells.push({ id: ap * nML + ml, apIdx: ap, mlIdx: ml, value: 0 });
+        cells.push({ id: ml * nAP + ap, apIdx: ap, mlIdx: ml, value: 0 });  // ML-major
       }
     }
     renderer.render(cells, {
@@ -167,10 +167,10 @@ export function MaskPanel({ tensorName, nAP, nML }: MaskPanelProps) {
     const rect = canvas.getBoundingClientRect();
     const id = rendererRef.current.hitTest(e.clientX - rect.left, e.clientY - rect.top);
     if (id === null) return;
-    const apIdx = Math.floor(id / nML);
-    const mlIdx = id % nML;
-    if (mode === "row") toggleRow(tensorName, apIdx, nML);
-    else if (mode === "col") toggleCol(tensorName, mlIdx, nAP, nML);
+    const mlIdx = Math.floor(id / nAP);  // ML-major: id = ml*nAP + ap
+    const apIdx = id % nAP;
+    if (mode === "row") toggleRow(tensorName, apIdx, nAP, nML);
+    else if (mode === "col") toggleCol(tensorName, mlIdx, nAP);
     else toggleId(tensorName, id);
   };
 

@@ -67,12 +67,13 @@ def test_tensor_scope_state_registry_flow() -> None:
 def test_validate_and_flatten_grid_round_trip() -> None:
     grid = _grid_data().transpose("ML", "time", "AP")
     normalized = validate_and_normalize_grid(grid)
-    assert normalized.dims == ("time", "AP", "ML")
+    assert normalized.dims == ("time", "ML", "AP")  # ML-major canonical (ADR-0012)
 
     flat = flatten_grid_to_channels(normalized)
     assert flat.dims == ("time", "channel")
-    np.testing.assert_array_equal(flat.coords["AP"].values, [0, 0, 0, 1, 1, 1])
-    np.testing.assert_array_equal(flat.coords["ML"].values, [0, 1, 2, 0, 1, 2])
+    # ML-major: channel = ml*n_ap + ap
+    np.testing.assert_array_equal(flat.coords["ML"].values, [0, 0, 1, 1, 2, 2])
+    np.testing.assert_array_equal(flat.coords["AP"].values, [0, 1, 0, 1, 0, 1])
 
     restored = validate_and_normalize_grid(flat)
     np.testing.assert_allclose(restored.values, normalized.values)

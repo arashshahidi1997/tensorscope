@@ -121,7 +121,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
 
     // Build lookup for masked-aware rendering.
     const cellByPos = new Map<number, SpatialCellWithId>();
-    for (const c of cells) cellByPos.set(c.apIdx * nML + c.mlIdx, c);
+    for (const c of cells) cellByPos.set(c.mlIdx * nAP + c.apIdx, c);  // ML-major
 
     // 1. Build the per-cell value image — masked cells are transparent in
     //    this layer (we'll paint the hatch overlay on top), so the smoothing
@@ -129,10 +129,10 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     const img = ctx.createImageData(nML, nAP);
     for (let ap = 0; ap < nAP; ap++) {
       for (let ml = 0; ml < nML; ml++) {
-        const flatId = ap * nML + ml;
+        const flatId = ml * nAP + ap;  // ML-major channel id (matches maskSet)
         const isMasked = maskSet ? maskSet.has(flatId) : false;
         const cell = cellByPos.get(flatId);
-        const px = (ap * nML + ml) * 4;
+        const px = (ap * nML + ml) * 4;  // ImageData buffer index (row=ap, col=ml) — display, NOT the channel id
         if (isMasked) {
           // Solid neutral fill so a smoothing blit doesn't leak data colour
           // into the masked footprint; the hatched overlay paints on top.
@@ -205,7 +205,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     const hasRegionOverlay = !!(regionByFlatId && regionByFlatId.size > 0);
     for (let ap = 0; ap < nAP; ap++) {
       for (let ml = 0; ml < nML; ml++) {
-        const flatId = ap * nML + ml;
+        const flatId = ml * nAP + ap;  // ML-major channel id (matches maskSet / regionByFlatId)
         const x = this.offsetX + ml * this.cellW;
         const y = this.offsetY + ap * this.cellH;
         const isMasked = maskSet ? maskSet.has(flatId) : false;
@@ -279,7 +279,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     const mlIdx = Math.floor((x - this.offsetX) / this.cellW);
     const apIdx = Math.floor((y - this.offsetY) / this.cellH);
     if (mlIdx < 0 || mlIdx >= this.nML || apIdx < 0 || apIdx >= this.nAP) return null;
-    return apIdx * this.nML + mlIdx;
+    return mlIdx * this.nAP + apIdx;  // ML-major flat id (ADR-0012)
   }
 
   dispose(): void {
