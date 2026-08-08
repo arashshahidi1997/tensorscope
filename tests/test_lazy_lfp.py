@@ -151,3 +151,71 @@ def test_lazy_oversized_window_raises_instead_of_oom(monkeypatch) -> None:
             state.tensor_slice_v2_bytes("signal", req)
     finally:
         os.unlink(path)
+
+
+def test_lazy_processing_not_materialized() -> None:
+    """Enabling processing on a lazy memmap must NOT run the full-tensor pipeline
+    (CMR/notch/z-score read the WHOLE array → materialise the file → OOM). It
+    serves the raw window and surfaces a non-fatal note instead of crashing."""
+    from tensorscope.server.models import ProcessingParamsDTO
+
+    tensor, path = _lazy_grid_tensor()
+    try:
+        state = create_server_state(tensor, tensor_name="signal")
+        state.set_processing(ProcessingParamsDTO(enabled=True, cmr=True))
+        req = TensorSliceRequestDTO(
+            view_type="timeseries", selection=SelectionDTO(time=10, freq=0, ap=0, ml=0),
+            time_range=[10.0, 12.0], max_points=2560, downsample="minmax",
+        )
+        _src, _sliced, meta, _prov = state._prepare_slice("signal", req)
+        # No full-tensor processed cache was built (that read = the whole file).
+        assert not state._processed_cache, "lazy source must not build a processed tensor"
+        # Reported as requested-but-not-applied, with a memmap note.
+        assert meta["applied"] is False
+        assert "memory-mapped" in (meta["error"] or "")
+        # Still serves the raw window rather than erroring.
+        assert len(state.tensor_slice_v2_bytes("signal", req)) > 0
+    finally:
+        os.unlink(path)
+
+
+def test_lazy_event_average_refused() -> None:
+    """event_average stacks epochs from the WHOLE recording, so on a lazy memmap
+    it must raise (→ HTTP 400) rather than materialise the file and OOM."""
+    import pytest
+
+    from tensorscope.server.models import EventAverageParamsDTO
+
+    tensor, path = _lazy_grid_tensor()
+    try:
+        state = create_server_state(tensor, tensor_name="signal")
+        req = TensorSliceRequestDTO(
+            view_type="event_average",
+            selection=SelectionDTO(time=0, freq=0, ap=0, ml=0),
+            event_average_params=EventAverageParamsDTO(
+                event_stream_name="spindles", lag_window=(-0.5, 0.5),
+                aggregate="mean", pool_channels=True,
+            ),
+        )
+        with pytest.raises(ValueError, match="memory-mapped"):
+            state.tensor_slice_v2_bytes("signal", req)
+    finally:
+        os.unlink(path)
+
+
+def test_lazy_navigator_falls_back_without_overview() -> None:
+    """A lazy tensor whose precomputed overview failed to build must still serve
+    the navigator (strided on the fly) instead of reading its full-session window
+    off the memmap and tripping the windowed read cap → 400."""
+    tensor, path = _lazy_grid_tensor()
+    try:
+        del tensor.attrs["_nav_overview"]  # simulate a failed overview build at load
+        state = create_server_state(tensor, tensor_name="signal")
+        dur = tensor.sizes["time"] / FS
+        nav = TensorSliceRequestDTO(
+            view_type="navigator", selection=SelectionDTO(time=10, freq=0, ap=0, ml=0),
+            time_range=[0.0, dur], max_points=800, downsample="minmax",
+        )
+        assert len(state.tensor_slice_v2_bytes("signal", nav)) > 0
+    finally:
+        os.unlink(path)

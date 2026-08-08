@@ -391,13 +391,16 @@ class ServerState:
         """Get processed version of tensor, using cache if available."""
         node = self.get_node(name)
         masked_ids = self.channel_masks.get(name, [])
-        # Masks join the processing hash: spatial smoothing now excludes masked
-        # channels (so a bad channel can't leak into neighbours), which makes the
-        # processed / LOD / channel-scale caches mask-dependent. A mask change
-        # therefore invalidates them here.
-        params_hash = self.processing.model_dump_json() + "|masks=" + json.dumps(
-            self.channel_masks, sort_keys=True
-        )
+        # Masks change the PROCESSED tensor only via spatial smoothing (it excludes
+        # masked channels so a bad channel can't leak into neighbours). Fold masks
+        # into the cache hash ONLY when spatial_median is active; otherwise a mask
+        # toggle would needlessly invalidate the full-tensor processed / LOD /
+        # channel-scale caches and re-incur the ADR-0011 cold-start, even though the
+        # processed output doesn't depend on the mask. (The mask is still applied
+        # per-window downstream in apply_slice_request regardless.)
+        params_hash = self.processing.model_dump_json()
+        if self.processing.spatial_median:
+            params_hash += "|masks=" + json.dumps(self.channel_masks, sort_keys=True)
 
         if self._processed_params_hash != params_hash:
             self._processed_cache.clear()
@@ -524,13 +527,39 @@ class ServerState:
         """Compute one slice from scratch (the P1 cache-miss path)."""
         node = self.get_node(name)
         processing_requested = bool(self.processing and self.processing.has_any_active())
-        if processing_requested:
-            data = self._get_processed_tensor(name)
-        else:
+        if not processing_requested:
             data = node.data
+            self._processing_errors.pop(name, None)
+        elif _is_lazy(node.data):
+            # A lazy/memmap recording cannot run the full-tensor processing
+            # pipeline: CMR / notch / bandpass / spatial-median / z-score each read
+            # the WHOLE array, materialising the entire multi-GB file into RAM and
+            # OOM-killing the single worker (the exact failure lazy serving exists
+            # to avoid — the other lazy guards cover LOD, the windowed read cap, and
+            # the channel-scale, but not this path). Serve the raw windowed read and
+            # surface a non-fatal note instead of crashing. (Windowed lazy
+            # processing is future work — ADR-0011.)
+            data = node.data
+            self._processing_errors[name] = (
+                "processing is unavailable for memory-mapped recordings "
+                "(it would read the whole file into RAM); showing raw data"
+            )
+        else:
+            data = self._get_processed_tensor(name)
         processing_error = self._processing_errors.get(name)
         masked_ids = self.channel_masks.get(name, [])
         if request.view_type == "event_average":
+            if _is_lazy(data):
+                # event_average stacks epochs from across the WHOLE recording (and a
+                # channel mask NaN-fills the full tensor), so it can't be served from
+                # bounded windowed reads — on a lazy/memmap source it would
+                # materialise the entire file into RAM and OOM the worker (it also
+                # returns before the windowed read cap below). Refuse cleanly (→ 400)
+                # instead of crashing. (Opt-in view; windowed support is future work.)
+                raise ValueError(
+                    "event_average is unavailable for memory-mapped recordings "
+                    "(it reads the whole file); it needs an in-memory tensor"
+                )
             # event_average sources from the FULL tensor (not a time-windowed
             # view) since the lag windows are anchored at event onsets that
             # span the recording. apply_slice_request's time/freq windowing
@@ -1086,6 +1115,15 @@ def apply_slice_request(
         _overview = data.attrs.get("_nav_overview")
         if _overview is not None:
             sliced = _overview
+        elif _is_lazy(data) and "time" in data.dims:
+            # No precomputed overview (e.g. the build failed at load): stride the
+            # source on the fly so the navigator still shows the WHOLE session,
+            # instead of reading its full-session window straight off the memmap and
+            # tripping the windowed read cap below (→ 400) on the one view that must
+            # orient the long file. A strided slice touches only the sampled rows.
+            n_t = int(data.sizes["time"])
+            stride = max(1, n_t // 6_000)  # ~6k points, matching cli._nav_overview
+            sliced = data.isel(time=slice(0, None, stride))
 
     # 1. Window by time + freq first (cheap, reduces data before processing).
     if request.time_range is not None and "time" in sliced.dims:
@@ -1769,6 +1807,12 @@ def _compute_csd_depth(data: xr.DataArray) -> xr.DataArray:
     )
 
 
+# Cap on the transient element count held by the NaN-aware footprint median's
+# stack-of-shifts (size² copies of the block). Bounds peak RAM regardless of
+# recording length: at size=3 a ~4 M-element block → a 9×4 M×8 B ≈ 288 MB stack.
+_NANMEDIAN_STACK_ELEMS = 36_000_000
+
+
 def _grid_footprint_nanmedian(
     arr: np.ndarray, *, size: int, ap_axis: int, ml_axis: int
 ) -> np.ndarray:
@@ -1779,6 +1823,10 @@ def _grid_footprint_nanmedian(
     cells in each footprint. scipy's ``median_filter`` is NOT NaN-aware — a
     single NaN (a masked/bad channel, or a sparse-lattice gap) propagates to
     every neighbour in its footprint — so masked cells would otherwise leak.
+
+    The ``size²`` shifted copies are stacked per time-chunk (not for the whole
+    recording at once) so peak RAM stays bounded on long tensors: a full-session
+    ``(time, ML, AP)`` grid would otherwise hold a 9× float64 transient.
     """
     r = int(size) // 2
     pad = [(0, 0)] * arr.ndim
@@ -1787,18 +1835,37 @@ def _grid_footprint_nanmedian(
     padded = np.pad(arr, pad, mode="edge")
     n_ap = arr.shape[ap_axis]
     n_ml = arr.shape[ml_axis]
-    windows = []
-    for d_ap in range(int(size)):
-        for d_ml in range(int(size)):
-            sl = [slice(None)] * arr.ndim
-            sl[ap_axis] = slice(d_ap, d_ap + n_ap)
-            sl[ml_axis] = slice(d_ml, d_ml + n_ml)
-            windows.append(padded[tuple(sl)])
-    stack = np.stack(windows, axis=0)
-    with warnings.catch_warnings():
-        # All-NaN footprint (every neighbour masked) → NaN, which is correct.
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        return np.nanmedian(stack, axis=0)
+
+    def _median_block(block: np.ndarray) -> np.ndarray:
+        windows = []
+        for d_ap in range(int(size)):
+            for d_ml in range(int(size)):
+                sl = [slice(None)] * block.ndim
+                sl[ap_axis] = slice(d_ap, d_ap + n_ap)
+                sl[ml_axis] = slice(d_ml, d_ml + n_ml)
+                windows.append(block[tuple(sl)])
+        stack = np.stack(windows, axis=0)
+        with warnings.catch_warnings():
+            # All-NaN footprint (every neighbour masked) → NaN, which is correct.
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            return np.nanmedian(stack, axis=0)
+
+    # Chunk along the largest leading (non-spatial) axis — usually time — so the
+    # size²× transient stack is bounded regardless of how long the recording is.
+    lead_axes = [a for a in range(arr.ndim) if a not in (ap_axis, ml_axis)]
+    footprint = int(size) * int(size)
+    if not lead_axes or arr.size * footprint <= _NANMEDIAN_STACK_ELEMS:
+        return _median_block(padded)
+    caxis = max(lead_axes, key=lambda a: arr.shape[a])
+    n = arr.shape[caxis]
+    per_index = max(1, int(arr.size // max(1, n))) * footprint  # stack elems / caxis idx
+    chunk = max(1, int(_NANMEDIAN_STACK_ELEMS // per_index))
+    out = np.empty_like(arr)
+    for lo in range(0, n, chunk):
+        sl = [slice(None)] * arr.ndim
+        sl[caxis] = slice(lo, min(n, lo + chunk))  # padded is unpadded on caxis → 1:1
+        out[tuple(sl)] = _median_block(padded[tuple(sl)])
+    return out
 
 
 def _spatial_median_grid(grid: xr.DataArray, *, size: int) -> xr.DataArray:
@@ -1884,10 +1951,23 @@ def compute_channel_scale(
     n_time = int(data.sizes["time"])
     if n_time > max_samples:
         if _is_lazy(data):
-            # Lazy/memmap: a strided read pulls every dask chunk (≈ the whole
-            # file). A contiguous head reads only a couple of chunks and still
-            # gives a robust per-channel scale for (locally stationary) LFP.
-            sub = data.isel(time=slice(0, max_samples))
+            # Lazy/memmap: spread the subsample across the WHOLE recording as a few
+            # contiguous blocks. A single contiguous HEAD biases the whole-session
+            # display scale toward the first ~seconds (amplifier settling, or a
+            # channel that only becomes active later) — the "breathing amplitude"
+            # artefact fix #2 exists to prevent, and it disagrees with the eager
+            # path. A handful of evenly-spaced blocks is representative yet still
+            # reads only a few contiguous memmap runs (cheap), not max_samples
+            # fully-scattered rows.
+            n_blocks = 8
+            block = max(1, max_samples // n_blocks)
+            starts = np.unique(
+                np.linspace(0, max(0, n_time - block), n_blocks).astype(int)
+            )
+            idx = np.unique(
+                np.concatenate([np.arange(s, min(s + block, n_time)) for s in starts])
+            )
+            sub = data.isel(time=idx)
         else:
             idx = np.unique(np.linspace(0, n_time - 1, max_samples).astype(int))
             sub = data.isel(time=idx)
