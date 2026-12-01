@@ -107,14 +107,37 @@ class PairContext:
         *,
         time_col: str = "t",
         id_col: str = "event_id",
+        start_col: str | None = None,
+        end_col: str | None = None,
         style: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Register an event stream on the paired session.
+
+        ``start_col`` / ``end_col`` name the interval-boundary columns; they
+        are renamed to the viewer's span convention (``t_start`` / ``t_end``)
+        so the timeseries shades each event's [start, end] interval. Columns
+        already named ``t0/t1``, ``event_start/event_end``, ``t_start/t_end``,
+        ``start_time/end_time``, ``onset/offset`` (or a ``duration`` column)
+        are picked up without this. Explicit naming matters for dual-clock
+        data (e.g. ``t_start_ecog`` vs ``t_start_npx``): the viewer never
+        guesses which clock to shade.
+        """
         if isinstance(events, EventStream):
             df = events.df
             time_col = events.time_col
             id_col = events.id_col
         else:
             df = events
+        if start_col is not None or end_col is not None:
+            rename: dict[str, str] = {}
+            if start_col is not None:
+                rename[str(start_col)] = "t_start"
+            if end_col is not None:
+                rename[str(end_col)] = "t_end"
+            missing = [c for c in rename if c not in df.columns]
+            if missing:
+                raise ValueError(f"start_col/end_col not in DataFrame: {missing}")
+            df = df.rename(columns=rename)
         body = {
             "name": name,
             "df_b64": dataframe_to_b64(df),

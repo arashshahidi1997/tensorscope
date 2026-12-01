@@ -629,3 +629,22 @@ def test_native_default_offset_is_2x_robust_scale() -> None:
     _, used = native_offset(da, offset=None, gain=1.0, center=center, scale_hint=scale)
     expected = 2.0 * float(np.nanmedian(np.asarray(scale.values, dtype=float)))
     assert used == pytest.approx(expected)
+
+
+def test_add_events_start_end_col_rename() -> None:
+    """Nit 3 (D4R round 2): explicit interval columns map to t_start/t_end."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    df = pd.DataFrame({
+        "event_id": ["a"], "t": [0.3],
+        "t_start_ecog": [0.25], "t_end_ecog": [0.35],
+    })
+    ctx.add_events("spans", df, start_col="t_start_ecog", end_col="t_end_ecog")
+    win = client.get(
+        "/api/v1/events/spans/window", params={"t0": 0.0, "t1": 1.0}
+    ).json()
+    rec = win[0]["record"]
+    assert float(rec["t_start"]) == pytest.approx(0.25)
+    assert float(rec["t_end"]) == pytest.approx(0.35)
+    with pytest.raises(ValueError, match="start_col/end_col"):
+        ctx.add_events("bad", df, start_col="nope")

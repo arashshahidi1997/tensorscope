@@ -1026,12 +1026,23 @@ export function TimeseriesSliceView({
                     ctx.textBaseline = "middle";
                     ctx.fillStyle = "#8b949e";
                     const n = Math.min(names.length, offsets.length);
+                    // Fit each name to the axis gutter (right-aligned at
+                    // bbox.left): a long name would otherwise run off the
+                    // canvas' left edge ("ECoG grid mean" → "CoG grid mean").
+                    const maxW = Math.max(12 * dprN, u.bbox.left - 8 * dprN);
                     for (let i = 0; i < n; i++) {
                       const name = names[i];
                       if (name == null) continue;
                       const y = u.valToPos(offsets[i], "y", true);
                       if (y < u.bbox.top || y > u.bbox.top + u.bbox.height) continue;
-                      ctx.fillText(name.slice(0, 14), u.bbox.left - 6 * dprN, y);
+                      let txt = name;
+                      if (ctx.measureText(txt).width > maxW) {
+                        while (txt.length > 1 && ctx.measureText(`${txt}…`).width > maxW) {
+                          txt = txt.slice(0, -1);
+                        }
+                        txt = `${txt}…`;
+                      }
+                      ctx.fillText(txt, u.bbox.left - 6 * dprN, y);
                     }
                     ctx.restore();
                     return;
