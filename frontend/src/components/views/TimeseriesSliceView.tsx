@@ -8,6 +8,7 @@ import { getColormapLUT } from "./colormaps";
 import { unmaskedRasterRange } from "./colorRange";
 import { useProbeLayoutQuery } from "../../api/queries";
 import { useAppStore, type BandPreset } from "../../store/appStore";
+import { useMaskStore } from "../../store/maskStore";
 import { useViewportStore } from "../../store/viewportStore";
 import { useChannelViewportShortcuts } from "./useChannelViewportShortcuts";
 import { CrosshairOverlay } from "./CrosshairOverlay";
@@ -22,6 +23,7 @@ import { TimeseriesNavStrip } from "./TimeseriesNavStrip";
 import { COINCIDENCE_COLOR } from "./eventStreamColors";
 import { resolveEventSpan } from "./eventFilterLogic";
 import { restackBandpassToRawMean } from "./timeseriesBandpass";
+import { seriesKeyFlatId } from "./timeseriesMask";
 
 const COLORS = ["#d3ff68", "#73d2de", "#ff9770", "#c492ff", "#f4d35e", "#8bd450", "#ff6b9d", "#a8e6cf"];
 
@@ -56,6 +58,10 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
 
   type DragState = {
     active: boolean;
+    /** This drag is a box-zoom (vs a pan). Decided at mousedown via XOR of
+     *  the primary tool and the Shift key, so pan + box-zoom are always both
+     *  available — neither is a mode you have to leave the other for. */
+    boxZoom: boolean;
     startX: number;
     startMin: number;
     startMax: number;
@@ -66,6 +72,7 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
 
   const drag: DragState = {
     active: false,
+    boxZoom: false,
     startX: 0,
     startMin: 0,
     startMax: 0,
@@ -73,6 +80,11 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     cachedOverLeft: 0,
     cachedPlotW: 1,
   };
+
+  // Bokeh-style non-modal drag: the toolbar picks the *primary* drag tool;
+  // holding Shift gives the other one. So whichever you pick, pan stays
+  // reachable. `true` → this gesture box-zooms; `false` → it pans.
+  const isBoxZoom = (shift: boolean) => (refs.toolRef.current === "zoom") !== shift;
 
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   const overX = (clientX: number) => clamp(clientX - drag.cachedOverLeft, 0, drag.cachedPlotW);
@@ -93,7 +105,8 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     drag.startX = e.clientX - rect.left;
     drag.startMin = chart.scales.x.min ?? 0;
     drag.startMax = chart.scales.x.max ?? 1;
-    if (refs.toolRef.current === "pan") {
+    drag.boxZoom = isBoxZoom(e.shiftKey);
+    if (!drag.boxZoom) {
       over.style.cursor = "grabbing";
     } else {
       selBox.style.left = `${drag.startX}px`;
@@ -109,7 +122,7 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     if (Math.abs(dx) > 3) drag.moved = true;
     if (!drag.moved) return;
 
-    if (refs.toolRef.current === "pan") {
+    if (!drag.boxZoom) {
       const range = drag.startMax - drag.startMin;
       const shift = (-dx / drag.cachedPlotW) * range;
       chart.setScale("x", { min: drag.startMin + shift, max: drag.startMax + shift });
@@ -126,8 +139,8 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     drag.active = false;
     const x = overX(e.clientX);
 
-    if (refs.toolRef.current === "pan") {
-      over.style.cursor = "grab";
+    if (!drag.boxZoom) {
+      over.style.cursor = isBoxZoom(false) ? "crosshair" : "grab";
       if (!drag.moved) {
         const t = fracToVal(x / drag.cachedPlotW);
         if (Number.isFinite(t)) refs.onSelectTimeRef.current?.(t);
@@ -215,7 +228,7 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
   window.addEventListener("mouseup", onMouseUp);
   over.addEventListener("wheel", onWheel, { passive: false });
   chart.root.addEventListener("wheel", onWheelYAxis, { passive: false });
-  over.style.cursor = refs.toolRef.current === "pan" ? "grab" : "crosshair";
+  over.style.cursor = isBoxZoom(false) ? "crosshair" : "grab";
 
   return () => {
     over.removeEventListener("mousedown", onMouseDown);
@@ -318,6 +331,15 @@ export function TimeseriesSliceView({
    */
   rasterData?: Raster | null;
 }) {
+  // Mask mode (ADR-0012 / NS2-style): masked channels are hidden from the
+  // timeseries entirely (re-stacked); in mask mode, clicking a trace masks its
+  // nearest channel. Uses the active tensor's mask (single-probe target).
+  const maskingMode = useAppStore((s) => s.maskingMode);
+  const tsMaskTensor = useAppStore((s) => s.selectedTensor);
+  const tsMaskedArray = useMaskStore((s) => (tsMaskTensor ? s.masks[tsMaskTensor] : undefined));
+  const tsToggleId = useMaskStore((s) => s.toggleId);
+  const tsMaskedSet = useMemo(() => new Set(tsMaskedArray ?? []), [tsMaskedArray]);
+
   const rootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<uPlot | null>(null);
@@ -477,20 +499,31 @@ export function TimeseriesSliceView({
     // and take the real total + start from the window (the fetched count is only
     // N_VISIBLE, so it can't tell us the total or the offset). Otherwise (grid /
     // small tensors that fetch everything) keep slicing the full set in-view.
-    const total = channelWindow ? channelWindow.total : raw.series.length;
     // Infer the grid's AP height from the channel keys (the ML-major flat-id
     // multiplier, ADR-0012). Only grid tensors carry `ap-…-ml-…` keys and those
     // are NEVER channel-windowed (grid has no `channel` dim → the server ignores
     // `channels`), so `raw.series` here holds the full grid and the inference
-    // stays correct.
+    // stays correct. Computed BEFORE the masked-channel filter (it needs nAP).
     let inferredNAP = 0;
     for (const s of raw.series) {
       const m = /^ap-(\d+)-ml-\d+$/.exec(s.key);
       if (m) inferredNAP = Math.max(inferredNAP, Number(m[1]) + 1);
     }
+    // Hide masked channels entirely (ADR-0012 mask UX): drop them before
+    // windowing so the remaining traces re-stack. The server already NaNs them;
+    // this removes the empty lane. NS2 `channelOrder`-style.
+    const visible = tsMaskedSet.size > 0
+      ? raw.series.filter((s) => {
+          const fid = seriesKeyFlatId(s.key, inferredNAP);
+          return fid == null || !tsMaskedSet.has(fid);
+        })
+      : raw.series;
+    // ADR-0011 Phase 1: when `channelWindow` is set the server already returned
+    // ONLY the visible band; otherwise slice to N_VISIBLE in-view.
+    const total = channelWindow ? channelWindow.total : visible.length;
     const maxStart = Math.max(0, total - N_VISIBLE);
     const start = channelWindow ? channelWindow.start : Math.min(maxStart, Math.max(0, tsFirstChannel));
-    const cap = channelWindow ? raw.series : raw.series.slice(start, start + N_VISIBLE);
+    const cap = channelWindow ? visible : visible.slice(start, start + N_VISIBLE);
     if (bandActive && v2BandpassData) {
       // Filter is keyed to the same time-window query, so the channel
       // ordering matches. Substitute values, keep keys/labels.
@@ -519,7 +552,7 @@ export function TimeseriesSliceView({
       inferredNAP,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total]);
+  }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total, tsMaskedSet]);
 
   // Register channel-viewport keyboard shortcuts ( [ / ] ) on the page.
   // Active whenever a timeseries view is mounted (one per workspace).
@@ -1292,6 +1325,37 @@ export function TimeseriesSliceView({
         {overEl && timeWindow &&
           createPortal(
             <CrosshairOverlay tLo={timeWindow[0]} tHi={timeWindow[1]} />,
+            overEl,
+          )}
+        {/* Mask mode: an overlay over the plot intercepts clicks (suppressing
+            pan/cursor gestures) and masks the channel whose stacked offset is
+            nearest the click — uPlot's own posToVal, so it's scale/order-robust.
+            Masking removes the trace (re-stacks); un-mask from the sidebar map. */}
+        {overEl && maskingMode &&
+          createPortal(
+            <div
+              className="ts-mask-overlay"
+              title="Mask mode: click a trace to mask that channel"
+              style={{ position: "absolute", inset: 0, cursor: "crosshair", zIndex: 6 }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                const chart = chartRef.current;
+                const raw = rawDataRef.current;
+                if (!chart || !raw || !tsMaskTensor || raw.offsets.length === 0) return;
+                const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+                const yVal = chart.posToVal(e.clientY - rect.top, "y");
+                let best = -1;
+                let bestD = Infinity;
+                for (let i = 0; i < raw.offsets.length; i++) {
+                  const d = Math.abs(raw.offsets[i] - yVal);
+                  if (d < bestD) { bestD = d; best = i; }
+                }
+                const key = best >= 0 ? series[best]?.key : undefined;
+                const fid = key != null ? seriesKeyFlatId(key, inferredNAP) : null;
+                if (fid != null) tsToggleId(tsMaskTensor, fid);
+              }}
+            />,
             overEl,
           )}
         {isRaster && rasterRange && (
