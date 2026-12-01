@@ -48,6 +48,26 @@ export function isWithinLoadedBuffer(
   return buffer[0] <= visible[0] && visible[1] <= buffer[1];
 }
 
+/**
+ * Reuse the loaded buffer only while it both covers the visible window AND is
+ * proportionate to it (≤ `maxRatio`× its width). A transiently huge window —
+ * e.g. the old tensor's range clamped across an agent tensor switch — would
+ * otherwise latch as the buffer and satisfy every later zoomed-in window
+ * forever, pinning the view to a coarse full-session slice (the fetch's point
+ * budget spread over minutes ⇒ ~10 dots per 1.5 s window; D4R live bug,
+ * 2026-12-01). The ratio leaves room for the normal overscan (×3), tile-snap
+ * slack, and a few zoom-in steps inside the buffer.
+ */
+export function shouldReuseBuffer(
+  visible: [number, number],
+  buffer: [number, number] | null,
+  maxRatio = 16,
+): buffer is [number, number] {
+  if (!buffer || !isWithinLoadedBuffer(visible, buffer)) return false;
+  const visWidth = Math.max(visible[1] - visible[0], 1e-9);
+  return buffer[1] - buffer[0] <= maxRatio * visWidth;
+}
+
 export type TimeNavigation = {
   /** Memoised selection DTO — stable identity across renders that don't change
    *  the underlying cursor/freq/spatial primitives. */
@@ -143,7 +163,7 @@ export function useTimeNavigation(timeCoord: CoordSummary | undefined): TimeNavi
   const timeseriesFetchWindow = useMemo<[number, number]>(() => {
     const visible = clampWindow(fetchWindow, timeCoord);
     const prev = bufferRef.current;
-    if (prev && isWithinLoadedBuffer(visible, prev)) return prev;
+    if (shouldReuseBuffer(visible, prev)) return prev;
     const next = clampWindow(overscanBuffer(visible), timeCoord);
     bufferRef.current = next;
     return next;

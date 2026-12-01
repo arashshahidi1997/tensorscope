@@ -459,8 +459,16 @@ export function clampWindow(
   const hi = typeof timeCoord?.max === "number" ? timeCoord.max : Infinity;
   const clo = Math.max(window[0], lo);
   const chi = Math.min(window[1], hi);
-  // If the window is entirely outside the data range, fall back to data bounds.
-  return clo < chi ? [clo, chi] : [lo === -Infinity ? window[0] : lo, hi === Infinity ? window[1] : hi];
+  if (clo < chi) return [clo, chi];
+  if (lo === -Infinity || hi === Infinity) return window;
+  // Entirely outside the data range — the old tensor's window right after an
+  // agent/tab tensor switch (disjoint multi-session recordings). Clamp a
+  // window-WIDTH slice to the nearest edge instead of falling back to the
+  // WHOLE data range: the full-range fetch painted ~10 pts/s polyline traces
+  // in the 1.5 s viewport until the fine refetch landed, and on a long
+  // recording it is also needlessly expensive (D4R live bug, 2026-12-01).
+  const width = Math.min(Math.max(window[1] - window[0], 1e-9), hi - lo);
+  return window[1] <= lo ? [lo, lo + width] : [hi - width, hi];
 }
 
 /**

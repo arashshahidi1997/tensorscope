@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { isWithinLoadedBuffer, overscanBuffer, useTimeNavigation } from "./useTimeNavigation";
+import { isWithinLoadedBuffer, overscanBuffer, shouldReuseBuffer, useTimeNavigation } from "./useTimeNavigation";
 import { useSelectionStore } from "../../store/selectionStore";
 import type { CoordSummary } from "../../api/types";
 
@@ -128,5 +128,24 @@ describe("useTimeNavigation — P7 overscan buffer + local pan", () => {
     act(() => useSelectionStore.setState({ timeWindow: [15, 19] }));
     act(() => vi.advanceTimersByTime(100));
     expect(result.current.timeseriesFetchWindow).toEqual([12, 22]);
+  });
+});
+
+describe("shouldReuseBuffer (D4R coarse-slice latch, 2026-12-01)", () => {
+  it("reuses a proportionate covering buffer", () => {
+    expect(shouldReuseBuffer([10, 12], [6, 16])).toBe(true);
+  });
+  it("rejects a buffer that does not cover the window", () => {
+    expect(shouldReuseBuffer([20, 22], [6, 16])).toBe(false);
+    expect(shouldReuseBuffer([10, 12], null)).toBe(false);
+  });
+  it("rejects a latched over-wide buffer so a zoomed-in window refetches fine data", () => {
+    // A transient full-range window (300 s) latched as the buffer must not
+    // satisfy a 1.5 s event window — that pinned the view to ~10 dots/1.5 s.
+    expect(shouldReuseBuffer([6727, 6728.5], [6709, 7009])).toBe(false);
+  });
+  it("still allows a few zoom-in steps inside a normal overscan buffer", () => {
+    // Normal buffer ≈ 3× window + tile snap; zooming in 2–3× stays a cache hit.
+    expect(shouldReuseBuffer([10.5, 11.5], [6, 16])).toBe(true);
   });
 });

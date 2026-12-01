@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -124,17 +125,24 @@ def create_app(
     return app
 
 
+_ERROR_LOG = logging.getLogger("tensorscope.api.errors")
+
+
 def register_error_handlers(app: FastAPI) -> None:
     """Install structured error handlers."""
 
     @app.exception_handler(KeyError)
-    async def handle_key_error(_: Request, exc: KeyError) -> JSONResponse:
+    async def handle_key_error(request: Request, exc: KeyError) -> JSONResponse:
         payload = ApiErrorDTO(code="not_found", message=str(exc), details=None)
+        _ERROR_LOG.info("404 %s %s: %s", request.method, request.url.path, exc)
         return JSONResponse(status_code=404, content=payload.model_dump())
 
     @app.exception_handler(ValueError)
-    async def handle_value_error(_: Request, exc: ValueError) -> JSONResponse:
+    async def handle_value_error(request: Request, exc: ValueError) -> JSONResponse:
         payload = ApiErrorDTO(code="invalid_request", message=str(exc), details=None)
+        # The access log only shows "400 Bad Request" — without this line the
+        # reason never reaches the server log (D4R pair review, 2026-12-01).
+        _ERROR_LOG.warning("400 %s %s: %s", request.method, request.url.path, exc)
         return JSONResponse(status_code=400, content=payload.model_dump())
 
 

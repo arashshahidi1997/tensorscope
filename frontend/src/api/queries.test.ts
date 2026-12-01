@@ -56,8 +56,13 @@ describe("clampWindow", () => {
     expect(clampWindow([5, 25], TIME_COORD)).toEqual([5, 25]);
   });
 
-  it("falls back to data bounds when window is entirely outside", () => {
+  it("clamps a window-width slice to the nearest edge when entirely outside", () => {
+    // Width ≥ the data range: degenerates to the full bounds (legacy result).
     expect(clampWindow([100, 200], TIME_COORD)).toEqual([0, 50]);
+    // Narrow window past the end → same width, pinned to the end.
+    expect(clampWindow([100, 101.5], TIME_COORD)).toEqual([48.5, 50]);
+    // Narrow window before the start → same width, pinned to the start.
+    expect(clampWindow([-10, -8.5], TIME_COORD)).toEqual([0, 1.5]);
   });
 
   it("leaves the window unchanged when coord bounds are unavailable", () => {

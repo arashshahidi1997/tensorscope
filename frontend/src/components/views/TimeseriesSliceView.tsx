@@ -1319,6 +1319,35 @@ export function TimeseriesSliceView({
       // — so external window changes (event nav) wouldn't move the x-axis. See
       // the live-debug finding in the handoff. batch() forces the commit.
       if (range) chart.batch(() => chart.setScale("x", { min: range[0], max: range[1] }));
+      // Y: setData(…, false) keeps the previous y-range. After a tensor switch
+      // whose series structure is identical (same probe → same keys/labels)
+      // the chart is NOT recreated, so the old tensor's span would cut off the
+      // top rows (D4R: first visible row "+60 µm" after ses-14 → ses-13).
+      // Re-fit Y when the new data materially over- or under-fills the current
+      // range — but never while the user holds a Y-zoom lock, and not for the
+      // small per-window min/max drift of an ordinary pan (no breathing).
+      if (!yLockedRef.current) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let s = 1; s < data.length; s++) {
+          const arr = data[s] as Float32Array;
+          for (let i = 0; i < arr.length; i++) {
+            const v = arr[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+          }
+        }
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          const span = hi - lo;
+          const curMin = chart.scales.y?.min;
+          const curMax = chart.scales.y?.max;
+          const stale =
+            curMin == null || curMax == null ||
+            lo < curMin - 0.05 * span || hi > curMax + 0.05 * span ||
+            curMax - curMin > 1.6 * span;
+          if (stale) chart.batch(() => chart.setScale("y", { min: lo, max: hi }));
+        }
+      }
     });
     reconcileChartSize();
     chart.redraw();
