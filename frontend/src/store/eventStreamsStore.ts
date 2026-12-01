@@ -25,6 +25,9 @@ export type EventStreamsState = {
 
 export type EventStreamsActions = {
   pinStream: (name: string) => void;
+  /** Replace the whole pinned set (agent pair control). Keeps the active
+   *  stream when it's still a member, else activates the first. */
+  setPinnedStreams: (names: string[]) => void;
   unpinStream: (name: string) => void;
   setActiveStream: (name: string) => void;
   setCoincidenceWindow: (s: number) => void;
@@ -50,6 +53,16 @@ export const useEventStreamsStore = create<EventStreamsState & EventStreamsActio
             pinnedStreams: [...s.pinnedStreams, name],
             activeStreamName: s.activeStreamName ?? name,
           };
+        }),
+
+      setPinnedStreams: (names) =>
+        set((s) => {
+          const next = [...new Set(names)];
+          const active =
+            s.activeStreamName && next.includes(s.activeStreamName)
+              ? s.activeStreamName
+              : next[0] ?? null;
+          return { pinnedStreams: next, activeStreamName: active };
         }),
 
       unpinStream: (name) =>

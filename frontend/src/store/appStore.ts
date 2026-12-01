@@ -105,6 +105,13 @@ type AppStore = {
    */
   tsFirstChannel: number;
   /**
+   * Agent-chosen visible timeseries rows (pair mode, friction 3): flat
+   * channel ids in display order, pushed by the pairing agent via
+   * `PUT /pair/channels`. When non-null it replaces the tsFirstChannel
+   * paging window entirely; null ⇒ default paging.
+   */
+  pairChannels: number[] | null;
+  /**
    * "Focus on one channel" mode for the timeseries + spectrogram_live
    * views. When non-null, both views slice with ap_range/ml_range
    * restricted to this single cell — the reviewer clicked a spatial
@@ -158,6 +165,7 @@ type AppStore = {
    */
   scrollChannels: (delta: number, total: number, nVisible: number) => void;
   setTsFirstChannel: (idx: number) => void;
+  setPairChannels: (channels: number[] | null) => void;
   /** Enter / leave focus-channel mode. Pass `null` to clear. */
   setFocusChannel: (coord: { ap: number; ml: number } | null) => void;
   setTimeseriesDisplayMode: (mode: "traces" | "raster") => void;
@@ -301,6 +309,14 @@ export const useAppStore = create<AppStore>((set) => ({
   setBandCustom: (lo, hi) => set({ bandCustom: [lo, hi] }),
   tsFirstChannel: 0,
   setTsFirstChannel: (idx) => set({ tsFirstChannel: Math.max(0, Math.floor(idx)) }),
+  pairChannels: null,
+  setPairChannels: (channels) =>
+    set({
+      pairChannels:
+        channels && channels.length > 0
+          ? channels.map((c) => Math.max(0, Math.floor(c)))
+          : null,
+    }),
   scrollChannels: (delta, total, nVisible) =>
     set((s) => {
       const maxStart = Math.max(0, total - nVisible);

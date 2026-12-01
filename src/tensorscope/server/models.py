@@ -183,6 +183,11 @@ class TensorMetaDTO(TensorSummaryDTO):
 
     available_views: list[str]
     coords: list[CoordSummaryDTO]
+    # JSON-coerced DataArray attrs (private "_"-prefixed keys dropped). Lets
+    # the frontend read dataset-provided annotations such as
+    # ``channel_labels`` (list of per-channel row names) without a schema
+    # change per attr. Pair friction 4.
+    attrs: dict[str, Any] = Field(default_factory=dict)
 
 
 class EventStreamMetaDTO(BaseModel):
@@ -826,3 +831,127 @@ class EventDecisionListDTO(BaseModel):
     path: str | None = None
     format: Literal["parquet", "csv"] | None = None
     saved_at: int | None = None
+
+
+# ── Agent-pairing control surface (pair-mode UI driving) ────────────────────
+#
+# DTOs for /api/v1/pair/* — the marimo-pair-style control surface an agent
+# uses to drive what the browser shows (docs/log/issue/
+# issue-arash-20261201-212903-584060.md). All endpoints work in any mode but
+# only change what a HUMAN sees under `serve --pair` (shared ServerState).
+
+
+class PairDisplayDTO(BaseModel):
+    """Per-tensor timeseries display mode (friction 2).
+
+    ``zscore`` (default): per-channel robust z-score + stacking offset of
+    ``offset`` z-units (legacy behaviour; ``offset`` defaults to 3.0).
+
+    ``native``: traces stay in data units (µV). Each channel is optionally
+    centered (per-channel median subtracted when ``center`` is true), scaled
+    by ``gain``, then stacked with a vertical offset of ``offset`` data units
+    per row. When ``offset`` is omitted a stable default is derived from the
+    per-channel robust scale (≈6× its median), so traces separate without
+    knowing amplitudes in advance.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["zscore", "native"] = "zscore"
+    offset: float | None = Field(default=None, gt=0.0)
+    gain: float = Field(default=1.0, gt=0.0)
+    center: bool = True
+
+
+class PairChannelsDTO(BaseModel):
+    """Agent-chosen visible timeseries rows (friction 3).
+
+    ``channels`` holds flat channel ids in DISPLAY ORDER (top → bottom).
+    ``None`` restores the default paging window (first N channels, [ / ] to
+    scroll). For grid tensors the flat id is ML-major (ADR-0012).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    channels: list[int] | None = None
+
+
+class PairViewsDTO(BaseModel):
+    """Agent-chosen active view panels (friction 5).
+
+    ``views`` is an explicit allow-list of view ids (e.g. ``["timeseries",
+    "navigator"]``); panels not listed are hidden and their queries never
+    fire. ``None`` restores "all available views on".
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    views: list[str] | None = None
+
+
+class PairEventStreamsDTO(BaseModel):
+    """Agent-chosen event-stream overlay set (D4R friction A).
+
+    ``streams`` are stream names in draw order; all of them get pinned onto
+    the timeseries overlay (and the first becomes the active table stream).
+    ``None`` releases agent control — the user's own pin set stays.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    streams: list[str] | None = None
+
+
+class PairActiveTensorDTO(BaseModel):
+    """Switch the tensor the workspace views render."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+
+
+class PairEventStepDTO(BaseModel):
+    """Step the cursor to the next/previous event of a stream (friction 6).
+
+    ``window_s``: when set, the viewport re-centers on the event with this
+    width; when omitted, the current viewport width is preserved (falling
+    back to 3 s when no viewport was ever set).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stream: str = Field(min_length=1)
+    direction: Literal["next", "prev"] = "next"
+    window_s: float | None = Field(default=None, gt=0.0)
+    # Past the last (or before the first) event: wrap to the other end
+    # instead of returning stepped=False with the state untouched.
+    wrap: bool = False
+
+
+class PairEventStepResultDTO(BaseModel):
+    """Reply for POST /pair/event_step."""
+
+    stream: str
+    event_id: str | None = None
+    time: float | None = None
+    stepped: bool = False
+    n_events: int = Field(ge=0)
+    selection: SelectionDTO | None = None
+    viewport: ViewportDTO | None = None
+
+
+class PairUiDTO(BaseModel):
+    """Snapshot of the shared pair-session UI state + a change counter.
+
+    ``rev`` increments on every published state change; a cheap poll of this
+    endpoint is the SSE fallback for proxy chains that buffer event streams.
+    """
+
+    rev: int = Field(ge=0)
+    selection: SelectionDTO
+    viewport: ViewportDTO
+    active_tensor: str | None = None
+    visible_channels: list[int] | None = None
+    active_views: list[str] | None = None
+    event_streams: list[str] | None = None
+    display: dict[str, PairDisplayDTO] = Field(default_factory=dict)

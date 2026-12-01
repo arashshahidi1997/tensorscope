@@ -34,6 +34,8 @@ from tensorscope.server.models import (
     ElectrodeLayoutDTO,
     EventStreamMetaDTO,
     LayoutDTO,
+    PairDisplayDTO,
+    PairUiDTO,
     ProbeLayoutDTO,
     ProcessingParamsDTO,
     SelectionDTO,
@@ -138,6 +140,19 @@ class ServerState:
     # alongside the LOD ladder. Initialized in __post_init__ for deepcopy isolation.
     _channel_scale_cache: dict = None  # type: ignore[assignment]
     _subscribers: list[_Subscriber] = field(default_factory=list)
+    # Monotonic state-change counter (agent-pairing): bumped on every publish,
+    # with or without live subscribers, so a cheap poll of GET /pair/ui can
+    # detect changes even when an intermediate proxy buffers the SSE stream.
+    _rev: int = 0
+    # Agent-pairing UI controls (/pair router): which timeseries rows show
+    # (flat channel ids in display order), which view panels are active, and
+    # per-tensor display params. None ⇒ frontend defaults apply.
+    visible_channels: list[int] | None = None
+    active_views: list[str] | None = None
+    # Agent-chosen event-stream overlay set (names, draw order). None ⇒ the
+    # frontend's own pin state (user-managed, persisted) is left alone.
+    event_streams: list[str] | None = None
+    display_params: dict[str, PairDisplayDTO] = field(default_factory=dict)
     # Per-tensor channel masks (flat channel ids: ml*n_ap+ap for grid, or channel idx).
     # Stored as sorted lists rather than sets so deepcopy + JSON round-trip is stable.
     channel_masks: dict[str, list[int]] = field(default_factory=dict)
@@ -209,6 +224,102 @@ class ServerState:
         self.app_state.viewport = Viewport(time_range=(float(t_lo), float(t_hi)))
         return ViewportDTO.from_viewport(self.app_state.viewport)
 
+    # ── agent-pairing control surface (/pair router) ─────────────────────
+    def pair_ui_dto(self) -> PairUiDTO:
+        """Snapshot of the agent-drivable UI state + the change counter."""
+        return PairUiDTO(
+            rev=self._rev,
+            selection=SelectionDTO.from_selection(self.app_state.selection),
+            viewport=ViewportDTO.from_viewport(self.app_state.viewport),
+            active_tensor=self.app_state.active_tensor,
+            visible_channels=(
+                list(self.visible_channels) if self.visible_channels is not None else None
+            ),
+            active_views=list(self.active_views) if self.active_views is not None else None,
+            event_streams=list(self.event_streams) if self.event_streams is not None else None,
+            display=dict(self.display_params),
+        )
+
+    def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
+        """Set which timeseries rows show (flat ids, display order); None resets."""
+        if channels is not None:
+            channels = [int(c) for c in channels]
+            if any(c < 0 for c in channels):
+                raise ValueError("channel ids must be >= 0")
+        self.visible_channels = channels
+        self.publish("channels_changed", {"channels": channels})
+        return channels
+
+    def set_active_views(self, views: list[str] | None) -> list[str] | None:
+        """Set the active view panels (explicit allow-list); None ⇒ all on."""
+        if views is not None:
+            views = [str(v) for v in views]
+        self.active_views = views
+        self.publish("views_changed", {"views": views})
+        return views
+
+    def set_active_tensor(self, name: str) -> str:
+        """Switch the workspace's active tensor (KeyError → 404 if unknown).
+
+        When the current viewport (or cursor) falls entirely outside the new
+        tensor's time range — multi-session reviews where each tensor covers
+        a different absolute time span — the view is reframed to the start of
+        the new tensor's range, preserving the window width (D4R friction B:
+        switching tensors otherwise left a blank panel).
+        """
+        node = self.app_state.tensors.get(name)  # raises KeyError if missing
+        self.app_state.active_tensor = name
+        self.publish("active_tensor_changed", {"name": name})
+
+        if "time" not in node.data.coords:
+            return name
+        tvals = node.data.coords["time"].values
+        if tvals.size == 0:
+            return name
+        tmin, tmax = float(tvals[0]), float(tvals[-1])
+        tr = self.app_state.viewport.time_range
+        sel_t = float(self.app_state.selection.time)
+        view_outside = tr is not None and (float(tr[1]) < tmin or float(tr[0]) > tmax)
+        cursor_outside = sel_t < tmin or sel_t > tmax
+        if view_outside or (tr is None and cursor_outside):
+            width = (float(tr[1]) - float(tr[0])) if tr is not None else 3.0
+            width = min(width, max(tmax - tmin, 1e-9))
+            lo, hi = tmin, tmin + width
+            selection = SelectionDTO.from_selection(self.app_state.selection)
+            selection = selection.model_copy(update={"time": max(0.0, (lo + hi) / 2.0)})
+            updated = self.update_selection(selection)
+            self.publish("selection_changed", updated.model_dump())
+            viewport = self.update_viewport(lo, hi)
+            self.publish("viewport_changed", viewport.model_dump(mode="json"))
+        return name
+
+    def set_event_streams(self, streams: list[str] | None) -> list[str] | None:
+        """Set which event streams overlay the timeseries (ValueError → 400).
+
+        Names must exist in the event registry. None releases agent control
+        (the browser keeps its current user-pinned set).
+        """
+        if streams is not None:
+            streams = [str(s) for s in streams]
+            known = set(self.events.list())
+            unknown = [s for s in streams if s not in known]
+            if unknown:
+                raise ValueError(f"unknown event stream(s): {unknown}")
+        self.event_streams = streams
+        self.publish("event_streams_changed", {"streams": streams})
+        return streams
+
+    def set_display_params(self, tensor: str, params: PairDisplayDTO) -> PairDisplayDTO:
+        """Set the per-tensor timeseries display mode (KeyError → 404 if unknown).
+
+        The P1 view cache key includes the display dump, so stale cached
+        slices are never served after a change — no cache clear needed.
+        """
+        self.app_state.tensors.get(tensor)  # raises KeyError if missing
+        self.display_params[tensor] = params
+        self.publish("display_changed", {"tensor": tensor, "params": params.model_dump()})
+        return params
+
     def subscribe(self, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop) -> _Subscriber:
         """Register an async subscriber that will receive published events.
 
@@ -226,6 +337,7 @@ class ServerState:
 
     def publish(self, event_type: str, payload: Any) -> None:
         """Broadcast an event to all subscribers. Safe to call from sync routes."""
+        self._rev += 1  # poll fallback sees the change even with no SSE subscriber
         if not self._subscribers:
             return
         message = {"type": event_type, "payload": payload}
@@ -475,7 +587,7 @@ class ServerState:
 
     def _view_cache_key(
         self, name: str, request: TensorSliceRequestDTO
-    ) -> tuple[str, str, tuple[int, ...], str]:
+    ) -> tuple[str, str, tuple[int, ...], str, str]:
         """Stable key for the P1 per-view result cache.
 
         Built from the full request dump (so every field that influences the
@@ -486,11 +598,13 @@ class ServerState:
         distinguish entries that legitimately coexist within one epoch.
         """
         masked = tuple(self.channel_masks.get(name, []))
+        display = self.display_params.get(name)
         return (
             name,
             request.model_dump_json(),
             masked,
             self.processing.model_dump_json(),
+            display.model_dump_json() if display is not None else "",
         )
 
     def _prepare_slice(
@@ -603,6 +717,7 @@ class ServerState:
         sliced = apply_slice_request(
             data, request, processing=None, masked_ids=masked_ids,
             lod_provider=lod_provider, channel_scale=channel_scale,
+            display=self.display_params.get(name),
         )
         # Bandpass is applied inside apply_slice_request (before downsample /
         # zscore); it stashes its provenance here. Pop so it never leaks to
@@ -891,11 +1006,33 @@ def tensor_summary(node: TensorNode) -> TensorSummaryDTO:
     )
 
 
+def _attrs_json(data: xr.DataArray) -> dict[str, Any]:
+    """DataArray attrs coerced to JSON-safe values (private ``_`` keys dropped)."""
+
+    def coerce(v: Any) -> Any:
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            return v
+        if isinstance(v, (list, tuple)):
+            return [coerce(x) for x in v]
+        if isinstance(v, dict):
+            return {str(k): coerce(x) for k, x in v.items()}
+        if isinstance(v, np.generic):
+            return v.item()
+        if isinstance(v, np.ndarray):
+            return [coerce(x) for x in v.tolist()]
+        return str(v)
+
+    return {
+        str(k): coerce(v) for k, v in data.attrs.items() if not str(k).startswith("_")
+    }
+
+
 def tensor_meta(node: TensorNode) -> TensorMetaDTO:
     return TensorMetaDTO(
         **tensor_summary(node).model_dump(),
         available_views=available_views(node.data),
         coords=[coord_summary(node.data, dim) for dim in node.data.dims if dim in node.data.coords],
+        attrs=_attrs_json(node.data),
     )
 
 
@@ -1087,6 +1224,7 @@ def apply_slice_request(
     masked_ids: list[int] | None = None,
     lod_provider: Callable[[], list[tuple[int, xr.DataArray]]] | None = None,
     channel_scale: tuple[xr.DataArray, xr.DataArray] | None = None,
+    display: PairDisplayDTO | None = None,
 ) -> xr.DataArray:
     """Apply selection/windowing/downsampling to a tensor.
 
@@ -1651,10 +1789,28 @@ def apply_slice_request(
         # (computed once over the full tensor) so amplitude is stable across
         # pan/zoom; fall back to window-local mean/std otherwise.
         _center, _scale = channel_scale if channel_scale is not None else (None, None)
-        sliced = zscore_offset(sliced, offset_scale=3.0, center=_center, scale=_scale)
         prior = list(sliced.attrs.get("display_transforms", []) or [])
+        if display is not None and display.mode == "native":
+            # Agent-selected native-units display (pair friction 2): keep data
+            # units (µV), optional per-channel centering, fixed stacking offset.
+            sliced, used_offset = native_offset(
+                sliced,
+                offset=display.offset,
+                gain=display.gain,
+                center=_center if display.center else None,
+                scale_hint=_scale,
+            )
+            note = f"native_offset(offset={used_offset:g}, gain={display.gain:g})"
+        else:
+            _off = (
+                float(display.offset)
+                if display is not None and display.offset is not None
+                else 3.0
+            )
+            sliced = zscore_offset(sliced, offset_scale=_off, center=_center, scale=_scale)
+            note = f"zscore_offset(scale={_off})"  # float repr: "scale=3.0" (legacy exact)
         sliced = sliced.assign_attrs(
-            {**dict(sliced.attrs), "display_transforms": prior + ["zscore_offset(scale=3.0)"]}
+            {**dict(sliced.attrs), "display_transforms": prior + [note]}
         )
 
     # Bandpass overlay: filter the z-scored, full-rate slice BEFORE
@@ -1991,6 +2147,68 @@ def compute_channel_scale(
     center_da = xr.DataArray(center, dims=non_time_dims, coords=coords)
     scale_da = xr.DataArray(scale, dims=non_time_dims, coords=coords)
     return center_da, scale_da
+
+
+def native_offset(
+    data: xr.DataArray,
+    *,
+    offset: float | None = None,
+    gain: float = 1.0,
+    center: xr.DataArray | None = None,
+    scale_hint: xr.DataArray | None = None,
+) -> tuple[xr.DataArray, float]:
+    """Stack channels in NATIVE data units (µV) with a fixed per-row offset.
+
+    The pair-mode alternative to :func:`zscore_offset` (friction 2): traces
+    keep their true amplitudes so they are comparable across depth. Each
+    channel is optionally centered (``center``: per-channel constants, e.g.
+    the robust median from :func:`compute_channel_scale`), multiplied by
+    ``gain``, then offset by ``offset`` data units per display row (row 0 on
+    top, matching the zscore path).
+
+    ``offset=None`` derives a stable default from ``scale_hint`` (the robust
+    per-channel scale): 6× its median × gain — wide enough that typical traces
+    separate without knowing amplitudes in advance. Returns the transformed
+    array and the offset actually used (for provenance/read-back).
+    """
+    spatial = "AP" in data.dims and "ML" in data.dims
+    channel_like = "channel" in data.dims
+
+    out = data
+    if center is not None:
+        out = out - center
+    if gain != 1.0:
+        out = out * gain
+
+    if not (spatial or channel_like):
+        return out, 0.0
+
+    if offset is None:
+        base = None
+        if scale_hint is not None:
+            base = float(np.nanmedian(np.asarray(scale_hint.values, dtype=float)))
+        if (base is None or not np.isfinite(base) or base <= 0) and "time" in data.dims:
+            base = float(np.nanmedian(np.asarray(data.std(dim="time").values, dtype=float)))
+        if base is None or not np.isfinite(base) or base <= 0:
+            base = 1.0
+        # ~2× the robust per-channel scale: tight enough that LFP sharp waves
+        # keep visible amplitude (6× flattened real LFP to hairlines — D4R
+        # retest 2026-12-01), loose enough that typical traces don't collide.
+        offset = 2.0 * base * float(gain)
+
+    stacked = out.stack(channel=("AP", "ML")) if spatial else out
+    n_ch = int(stacked.sizes["channel"])
+    ranks = np.arange(n_ch, dtype=float)
+    offsets = (n_ch - 1 - ranks) * float(offset)
+    offset_da = xr.DataArray(
+        offsets, coords={"channel": stacked.coords["channel"]}, dims=["channel"]
+    )
+    stacked = stacked + offset_da
+
+    out = stacked
+    if spatial:
+        out = out.unstack("channel").transpose(*data.dims)
+    return out, float(offset)
 
 
 def zscore_offset(

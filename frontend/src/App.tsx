@@ -78,7 +78,18 @@ function App() {
     if (!stateQuery.data) return;
     if (!selectedTensor) setSelectedTensor(stateQuery.data.active_tensor);
     if (!layoutDraft) setLayoutDraft(stateQuery.data.layout);
-    if (!initialized) initFromDTO(stateQuery.data.selection);
+    if (!initialized) {
+      // Honour a server-framed viewport on first load (pair friction 1: an
+      // agent frames the window BEFORE the page opens); fall back to the
+      // legacy recenter-on-cursor when no viewport was ever set.
+      const vp = stateQuery.data.viewport?.time_range;
+      initFromDTO(
+        stateQuery.data.selection,
+        Array.isArray(vp) && Number.isFinite(vp[0]) && Number.isFinite(vp[1])
+          ? [vp[0], vp[1]]
+          : undefined,
+      );
+    }
   }, [layoutDraft, selectedTensor, initialized, setLayoutDraft, setSelectedTensor, initFromDTO, stateQuery.data]);
 
   useEffect(() => {

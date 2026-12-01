@@ -366,3 +366,266 @@ def test_pair_context_set_viewport_and_follow() -> None:
     # Bad input — neither form supplied
     with pytest.raises(Exception):
         ctx.set_viewport()  # raises 400 → httpx HTTPStatusError
+
+
+# ── pair control surface (frictions 1–6, 2026-12-01) ─────────────────────
+
+
+def _channel_tensor() -> xr.DataArray:
+    rng = np.random.default_rng(0)
+    return xr.DataArray(
+        rng.normal(0.0, 50.0, size=(100, 4)).astype(np.float32),
+        dims=("time", "channel"),
+        coords={"time": np.arange(100) / 100.0, "channel": np.arange(4)},
+        attrs={"channel_labels": ["ecog_mean", "d1", "d2", "d3"], "units": "uV"},
+        name="lfp",
+    )
+
+
+def test_wire_string_coords_roundtrip() -> None:
+    """Friction 4: string channel coords must survive the wire (no OBJECT-buffer 400)."""
+    da = xr.DataArray(
+        np.zeros((3, 2), dtype=np.float32),
+        dims=("time", "channel"),
+        coords={"time": [0.0, 0.1, 0.2], "channel": np.array(["ecog_mean", "d1"])},
+    )
+    out = payload_to_dataarray(dataarray_to_payload(da))
+    assert list(out.coords["channel"].values) == ["ecog_mean", "d1"]
+    assert out.coords["channel"].dtype.kind == "U"  # fixed-width unicode, never object
+
+
+def test_post_tensor_with_string_channel_coords() -> None:
+    """Friction 4 end-to-end: add_tensor with string coords returns 200."""
+    client = TestClient(_app(pair_mode=True))
+    da = xr.DataArray(
+        np.zeros((3, 2), dtype=np.float32),
+        dims=("time", "channel"),
+        coords={"time": [0.0, 0.1, 0.2], "channel": np.array(["ecog_mean", "d1"], dtype=object)},
+    )
+    resp = client.post(
+        "/api/v1/tensors",
+        json={"name": "strcoords", "payload": dataarray_to_payload(da), "transform": "signal", "params": {}},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def test_tensor_meta_exposes_attrs() -> None:
+    """Friction 4 fallback: attrs (channel_labels) reach the client via meta."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    name = client.get("/api/v1/state").json()["active_tensor"]
+    meta = client.get(f"/api/v1/tensors/{name}").json()
+    assert meta["attrs"]["channel_labels"] == ["ecog_mean", "d1", "d2", "d3"]
+
+
+def test_pair_ui_snapshot_and_controls() -> None:
+    """Frictions 3/5/6: /pair/ui snapshots the controls; rev bumps per change."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    name = client.get("/api/v1/state").json()["active_tensor"]
+
+    ui0 = client.get("/api/v1/pair/ui").json()
+    assert ui0["visible_channels"] is None
+    assert ui0["active_views"] is None
+    rev0 = ui0["rev"]
+
+    assert client.put("/api/v1/pair/channels", json={"channels": [2, 0, 3]}).status_code == 200
+    assert client.put("/api/v1/pair/views", json={"views": ["timeseries", "navigator"]}).status_code == 200
+    assert client.put("/api/v1/pair/active_tensor", json={"name": name}).status_code == 200
+    assert (
+        client.put(f"/api/v1/pair/display/{name}", json={"mode": "native", "offset": 120.0}).status_code
+        == 200
+    )
+
+    ui1 = client.get("/api/v1/pair/ui").json()
+    assert ui1["visible_channels"] == [2, 0, 3]
+    assert ui1["active_views"] == ["timeseries", "navigator"]
+    assert ui1["active_tensor"] == name
+    assert ui1["display"][name]["mode"] == "native"
+    assert ui1["display"][name]["offset"] == 120.0
+    assert ui1["rev"] >= rev0 + 4  # every publish bumps, even with no SSE subscriber
+
+    # Reset forms
+    assert client.put("/api/v1/pair/channels", json={"channels": None}).status_code == 200
+    assert client.get("/api/v1/pair/ui").json()["visible_channels"] is None
+
+    # Unknown tensor → 404 (KeyError mapping)
+    assert client.put("/api/v1/pair/active_tensor", json={"name": "nope"}).status_code == 404
+    assert client.put("/api/v1/pair/display/nope", json={"mode": "native"}).status_code == 404
+
+
+def test_pair_event_step() -> None:
+    """Friction 6: next/prev event of a stream drives selection + viewport."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    df = pd.DataFrame({"event_id": ["r1", "r2", "r3"], "t": [0.2, 0.5, 0.8]})
+    resp = client.post(
+        "/api/v1/events",
+        json={"name": "ripples", "df_b64": dataframe_to_b64(df), "time_col": "t", "id_col": "event_id"},
+    )
+    assert resp.status_code == 200, resp.text
+
+    r1 = client.post(
+        "/api/v1/pair/event_step",
+        json={"stream": "ripples", "direction": "next", "window_s": 0.1},
+    ).json()
+    assert r1["stepped"] is True
+    assert r1["event_id"] == "r1"
+    assert r1["selection"]["time"] == pytest.approx(0.2)
+    lo, hi = r1["viewport"]["time_range"]
+    assert hi - lo == pytest.approx(0.1)
+    assert (lo + hi) / 2 == pytest.approx(0.2)
+
+    # Width defaults to the current viewport width when omitted.
+    r2 = client.post(
+        "/api/v1/pair/event_step", json={"stream": "ripples", "direction": "next"}
+    ).json()
+    assert r2["event_id"] == "r2"
+    lo2, hi2 = r2["viewport"]["time_range"]
+    assert hi2 - lo2 == pytest.approx(0.1)
+
+    r3 = client.post(
+        "/api/v1/pair/event_step", json={"stream": "ripples", "direction": "prev"}
+    ).json()
+    assert r3["event_id"] == "r1"
+
+    # Walk past the end: no next event → stepped False, state untouched.
+    client.post("/api/v1/pair/event_step", json={"stream": "ripples", "direction": "next"})
+    client.post("/api/v1/pair/event_step", json={"stream": "ripples", "direction": "next"})
+    r_end = client.post(
+        "/api/v1/pair/event_step", json={"stream": "ripples", "direction": "next"}
+    ).json()
+    assert r_end["stepped"] is False
+    assert r_end["selection"]["time"] == pytest.approx(0.8)
+
+    assert (
+        client.post(
+            "/api/v1/pair/event_step", json={"stream": "missing", "direction": "next"}
+        ).status_code
+        == 404
+    )
+
+
+def test_native_display_mode_applies_to_timeseries_slice() -> None:
+    """Friction 2: native display keeps data units + fixed stacking offset."""
+    from tensorscope.server.models import PairDisplayDTO, SelectionDTO, TensorSliceRequestDTO
+    from tensorscope.server.state import apply_slice_request
+
+    da = _channel_tensor()
+    req = TensorSliceRequestDTO(
+        view_type="timeseries",
+        selection=SelectionDTO(time=0.0, freq=0.0, ap=0, ml=0),
+        time_range=(0.0, 0.99),
+        max_points=10_000,
+        downsample="none",
+    )
+    display = PairDisplayDTO(mode="native", offset=1000.0, gain=1.0, center=False)
+    out = apply_slice_request(da, req, display=display)
+    n_ch = da.sizes["channel"]
+    for ch in range(n_ch):
+        expected = da.values[:, ch] + (n_ch - 1 - ch) * 1000.0
+        np.testing.assert_allclose(out.values[:, ch], expected, rtol=1e-5)
+    assert any(str(t).startswith("native_offset") for t in out.attrs["display_transforms"])
+
+    # Default (no display) stays the legacy zscore path.
+    out_z = apply_slice_request(da, req)
+    assert any(str(t).startswith("zscore_offset") for t in out_z.attrs["display_transforms"])
+
+
+def test_pair_client_control_methods() -> None:
+    """PairContext wrappers for the new control surface round-trip."""
+    app = create_app(_channel_tensor(), pair_mode=True)
+    # starlette's TestClient IS an httpx.Client — drive PairContext through it.
+    ctx = PairContext(client=TestClient(app))
+
+    name = ctx.list_tensors()[0]["name"]
+    ctx.set_viewport(t_center=0.5, t_window=0.4)
+    ui = ctx.read_ui()
+    assert ui["viewport"]["time_range"] == [pytest.approx(0.3), pytest.approx(0.7)]
+
+    ctx.set_window(0.2)
+    assert ctx.read_viewport()["time_range"] == [pytest.approx(0.4), pytest.approx(0.6)]
+
+    ctx.set_channels([1, 3])
+    ctx.set_views(["timeseries"])
+    ctx.set_display(name, mode="native", offset=90.0, center=True)
+    ctx.set_active_tensor(name)
+    ui = ctx.read_ui()
+    assert ui["visible_channels"] == [1, 3]
+    assert ui["active_views"] == ["timeseries"]
+    assert ui["display"][name]["offset"] == 90.0
+    ctx.close()
+
+
+# ── pair round 2 (D4R retest frictions, 2026-12-01) ──────────────────────
+
+
+def test_event_step_wrap() -> None:
+    """Friction C: wrap=True jumps to the other end instead of a no-op."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    df = pd.DataFrame({"event_id": ["e1", "e2"], "t": [0.2, 0.5]})
+    client.post(
+        "/api/v1/events",
+        json={"name": "ev", "df_b64": dataframe_to_b64(df), "time_col": "t", "id_col": "event_id"},
+    )
+    # Walk to the end…
+    client.post("/api/v1/pair/event_step", json={"stream": "ev", "direction": "next"})
+    client.post("/api/v1/pair/event_step", json={"stream": "ev", "direction": "next"})
+    # …no wrap: stepped False.
+    r = client.post("/api/v1/pair/event_step", json={"stream": "ev", "direction": "next"}).json()
+    assert r["stepped"] is False
+    # …wrap: back to the first event.
+    r = client.post(
+        "/api/v1/pair/event_step", json={"stream": "ev", "direction": "next", "wrap": True}
+    ).json()
+    assert r["stepped"] is True and r["event_id"] == "e1"
+
+
+def test_event_streams_control() -> None:
+    """Friction A: agent chooses the overlaid event streams; unknown → 400."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    for name in ("s1", "s2"):
+        df = pd.DataFrame({"event_id": ["x"], "t": [0.1]})
+        client.post(
+            "/api/v1/events",
+            json={"name": name, "df_b64": dataframe_to_b64(df), "time_col": "t", "id_col": "event_id"},
+        )
+    assert client.put("/api/v1/pair/event_streams", json={"streams": ["s2", "s1"]}).status_code == 200
+    assert client.get("/api/v1/pair/ui").json()["event_streams"] == ["s2", "s1"]
+    assert client.put("/api/v1/pair/event_streams", json={"streams": ["nope"]}).status_code == 400
+    assert client.put("/api/v1/pair/event_streams", json={"streams": None}).status_code == 200
+    assert client.get("/api/v1/pair/ui").json()["event_streams"] is None
+
+
+def test_active_tensor_reframes_out_of_range_viewport() -> None:
+    """Friction B: switching to a tensor whose time range excludes the current
+    view reframes to the start of the new range, preserving width."""
+    t1 = _channel_tensor()  # time 0..0.99
+    t2 = xr.DataArray(
+        np.zeros((100, 4), dtype=np.float32),
+        dims=("time", "channel"),
+        coords={"time": 50.0 + np.arange(100) / 100.0, "channel": np.arange(4)},
+        name="late",
+    )
+    client = TestClient(create_app({"early": t1, "late": t2}, pair_mode=True))
+    client.put("/api/v1/viewport", json={"t_lo": 0.2, "t_hi": 0.7})
+    client.put("/api/v1/pair/active_tensor", json={"name": "late"})
+    ui = client.get("/api/v1/pair/ui").json()
+    lo, hi = ui["viewport"]["time_range"]
+    assert lo == pytest.approx(50.0)
+    assert hi - lo == pytest.approx(0.5)  # width preserved
+    assert ui["selection"]["time"] == pytest.approx((lo + hi) / 2)
+    # Switching back within range leaves the view alone this time? No — early
+    # covers 0..0.99, view now 50..50.5 → out of range again → reframes to 0.
+    client.put("/api/v1/pair/active_tensor", json={"name": "early"})
+    lo2, hi2 = client.get("/api/v1/pair/ui").json()["viewport"]["time_range"]
+    assert lo2 == pytest.approx(0.0)
+    assert hi2 - lo2 == pytest.approx(0.5)
+
+
+def test_native_default_offset_is_2x_robust_scale() -> None:
+    """Friction 2: auto offset ≈2× the median robust channel scale (was 6×)."""
+    from tensorscope.server.state import compute_channel_scale, native_offset
+
+    da = _channel_tensor()
+    center, scale = compute_channel_scale(da)
+    _, used = native_offset(da, offset=None, gain=1.0, center=center, scale_hint=scale)
+    expected = 2.0 * float(np.nanmedian(np.asarray(scale.values, dtype=float)))
+    assert used == pytest.approx(expected)

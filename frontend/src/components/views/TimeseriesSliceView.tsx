@@ -265,6 +265,8 @@ function measureContainer(el: HTMLDivElement): MeasuredSize | null {
  * See `docs/design/channel-viewport.md`.
  */
 export const N_VISIBLE = 16;
+/** Upper bound on agent-selected rows (pair mode) — sanity cap, not paging. */
+const PAIR_MAX_ROWS = 48;
 
 export function TimeseriesSliceView({
   slice,
@@ -287,7 +289,13 @@ export function TimeseriesSliceView({
   timeWindow,
   dataRange,
   rasterData,
+  channelLabels,
 }: Omit<SliceViewProps, "slice"> & {
+  /**
+   * Dataset-provided per-channel row names (`attrs.channel_labels`, indexed
+   * by flat channel id). Replaces the generic `Ch N` labels when present.
+   */
+  channelLabels?: string[] | null;
   /** v2-only: present for v1-staying callers, omitted once `v2Data` drives the view. */
   slice?: SliceViewProps["slice"];
   brainstateIntervals?: BrainstateIntervalDTO[];
@@ -481,13 +489,15 @@ export function TimeseriesSliceView({
   // enough px to show structure. Scroll with [ / ] to page through the rest.
   // See `docs/design/channel-viewport.md`.
   const tsFirstChannel = useAppStore((s) => s.tsFirstChannel);
+  // Pair mode (friction 3): agent-chosen rows override the paging window.
+  const pairChannels = useAppStore((s) => s.pairChannels);
   // We don't yet know totalChannels at this point in the hook order — the
   // shortcut handler uses the slice's series length when it fires.
   // `totalChannels` is computed below in the memo; rather than thread it
   // through ref state, the shortcut just trusts the store + computes
   // the clamp inside `scrollChannels` based on what we know at call time.
 
-  const { times, series, totalChannels, firstChannel, inferredNAP } = useMemo(() => {
+  const { times, series, totalChannels, firstChannel, inferredNAP, rowNames } = useMemo(() => {
     // When a band is active we replace the raw signal values with the
     // filtered series values aligned to the raw's per-channel mean offset.
     // The chart structure stays identical so no rebuild is needed when the
@@ -520,10 +530,54 @@ export function TimeseriesSliceView({
       : raw.series;
     // ADR-0011 Phase 1: when `channelWindow` is set the server already returned
     // ONLY the visible band; otherwise slice to N_VISIBLE in-view.
-    const total = channelWindow ? channelWindow.total : visible.length;
+    let total = channelWindow ? channelWindow.total : visible.length;
     const maxStart = Math.max(0, total - N_VISIBLE);
-    const start = channelWindow ? channelWindow.start : Math.min(maxStart, Math.max(0, tsFirstChannel));
-    const cap = channelWindow ? visible : visible.slice(start, start + N_VISIBLE);
+    let start = channelWindow ? channelWindow.start : Math.min(maxStart, Math.max(0, tsFirstChannel));
+    let cap = channelWindow ? visible : visible.slice(start, start + N_VISIBLE);
+    // Pair mode (friction 3): the agent picked exact rows + their order via
+    // PUT /pair/channels. Flat ids resolve through the same key parser the
+    // mask uses, so `ch-N` and grid `ap-…-ml-…` keys both work.
+    if (pairChannels && pairChannels.length > 0) {
+      const byId = new Map<number, (typeof visible)[number]>();
+      for (const s of visible) {
+        const fid = seriesKeyFlatId(s.key, inferredNAP);
+        if (fid != null && !byId.has(fid)) byId.set(fid, s);
+      }
+      let picked = pairChannels
+        .map((id) => byId.get(id))
+        .filter((s): s is (typeof visible)[number] => s !== undefined)
+        .slice(0, PAIR_MAX_ROWS);
+      if (picked.length === 0) {
+        // No flat id resolved (e.g. a grid whose coord VALUES are fractional,
+        // so the `ap-…-ml-…` keys don't parse): treat the agent's ids as
+        // positional indices into the series order instead of dropping all.
+        picked = pairChannels
+          .filter((i) => i >= 0 && i < visible.length)
+          .map((i) => visible[i])
+          .slice(0, PAIR_MAX_ROWS);
+      }
+      if (picked.length > 0) {
+        cap = picked;
+        total = visible.length;
+        start = 0;
+      }
+    }
+    // Dataset-provided row names (friction 4): attrs.channel_labels[flat id]
+    // replaces the generic `Ch N` label wherever a label exists.
+    if (channelLabels && channelLabels.length > 0) {
+      cap = cap.map((s) => {
+        const fid = seriesKeyFlatId(s.key, inferredNAP);
+        const lbl = fid != null ? channelLabels[fid] : undefined;
+        return lbl ? { ...s, label: String(lbl) } : s;
+      });
+    }
+    // Per-row display names drawn left of the Y axis: a dataset-provided
+    // label (channel_labels remap above) or a string channel coord. Null for
+    // the generic machine forms — the grouped "0–3" labels then stay.
+    const rowNames = cap.map((s) => {
+      if (/^Ch -?\d+(\.\d+)?$|^\(.*\)$|^Signal$/.test(s.label)) return null;
+      return s.label.startsWith("Ch ") ? s.label.slice(3) : s.label;
+    });
     if (bandActive && v2BandpassData) {
       // Filter is keyed to the same time-window query, so the channel
       // ordering matches. Substitute values, keep keys/labels.
@@ -542,6 +596,7 @@ export function TimeseriesSliceView({
         totalChannels: total,
         firstChannel: start,
         inferredNAP,
+        rowNames,
       };
     }
     return {
@@ -550,14 +605,39 @@ export function TimeseriesSliceView({
       totalChannels: total,
       firstChannel: start,
       inferredNAP,
+      rowNames,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total, tsMaskedSet]);
+  }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total, tsMaskedSet, pairChannels, channelLabels]);
 
   // Register channel-viewport keyboard shortcuts ( [ / ] ) on the page.
   // Active whenever a timeseries view is mounted (one per workspace).
   useChannelViewportShortcuts({ totalChannels, nVisible: Math.min(N_VISIBLE, series.length) });
   const channelCapActive = totalChannels > series.length;
+
+  // Pair chrome fed to the canvas hooks through refs (the chart outlives
+  // renders): per-row names (friction 4) and the native-display row offset
+  // in data units, parsed from the server's display_transforms provenance —
+  // non-null switches the Y axis to a µV scale bar (friction 2).
+  const rowNamesRef = useRef<(string | null)[]>([]);
+  useEffect(() => { rowNamesRef.current = rowNames; });
+  const nativeOffsetUv = useMemo(() => {
+    const transforms =
+      v2Data?.meta?.display_transforms ?? slice?.meta?.display_transforms ?? [];
+    for (const t of transforms) {
+      const m = /^native_offset\(offset=([-+0-9.eE]+)/.exec(String(t));
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (Number.isFinite(v) && v > 0) return v;
+      }
+    }
+    return null;
+  }, [v2Data?.meta, slice?.meta]);
+  const nativeOffsetRef = useRef<number | null>(null);
+  useEffect(() => {
+    nativeOffsetRef.current = nativeOffsetUv;
+    chartRef.current?.redraw();
+  }, [nativeOffsetUv]);
 
   // G7: derive a per-visible-series region tag from the loaded probe layout.
   // Series keys are either `ch-N` (flat channel tensors) or `ap-A-ml-M`
@@ -851,6 +931,13 @@ export function TimeseriesSliceView({
                     stroke: "#8b949e",
                     ticks: { stroke: "#30363d" },
                     grid: { stroke: "#21262d" },
+                    // Native display (pair friction 2): the tick values are
+                    // stacked-offset sums (meaningless) — blank them; the µV
+                    // scale bar drawn in the drawAxes hook replaces them.
+                    values: (_u: uPlot, vals: number[]) =>
+                      nativeOffsetRef.current != null
+                        ? vals.map(() => "")
+                        : vals.map((v) => String(+v.toPrecision(6))),
                   },
             ],
             series: isRaster
@@ -877,10 +964,82 @@ export function TimeseriesSliceView({
               ],
               drawAxes: [
                 (u) => {
-                  // Draw auto-grouped channel labels to the left of the Y-axis.
-                  // Only shown when >= 8 channels are present; groups are 4 channels each.
+                  // Native display (pair friction 2): stacked-offset ticks are
+                  // blanked (axis `values` above); draw a µV scale bar in the
+                  // bottom-left of the plot area instead.
+                  const offUv = nativeOffsetRef.current;
+                  if (offUv != null) {
+                    // 1-2-5 round-down of ~60% of the per-row offset.
+                    const target = offUv * 0.6;
+                    const pow = Math.pow(10, Math.floor(Math.log10(target)));
+                    const mant = target / pow;
+                    const bar = (mant >= 5 ? 5 : mant >= 2 ? 2 : 1) * pow;
+                    const y0 = u.valToPos(0, "y", true);
+                    const y1 = u.valToPos(bar, "y", true);
+                    const hPx = Math.abs(y0 - y1);
+                    if (Number.isFinite(hPx) && hPx > 4) {
+                      const ctx = u.ctx;
+                      const dpr = window.devicePixelRatio || 1;
+                      const x = u.bbox.left + 12 * dpr;
+                      const yBot = u.bbox.top + u.bbox.height - 10 * dpr;
+                      const yTop = yBot - hPx;
+                      ctx.save();
+                      ctx.strokeStyle = "#e3b341";
+                      ctx.fillStyle = "#e3b341";
+                      ctx.lineWidth = 1.5 * dpr;
+                      ctx.beginPath();
+                      ctx.moveTo(x, yBot);
+                      ctx.lineTo(x, yTop);
+                      ctx.moveTo(x - 3 * dpr, yBot);
+                      ctx.lineTo(x + 3 * dpr, yBot);
+                      ctx.moveTo(x - 3 * dpr, yTop);
+                      ctx.lineTo(x + 3 * dpr, yTop);
+                      ctx.stroke();
+                      ctx.font = `${Math.round(10 * dpr)}px Inter,ui-sans-serif,sans-serif`;
+                      ctx.textAlign = "left";
+                      ctx.textBaseline = "middle";
+                      ctx.fillText(
+                        `${bar >= 1000 ? `${bar / 1000} mV` : `${bar} µV`}`,
+                        x + 6 * dpr,
+                        (yTop + yBot) / 2,
+                      );
+                      ctx.restore();
+                    }
+                  }
                   const offsets = rawDataRef.current?.offsets;
-                  if (!offsets || series.length < 8) return;
+                  if (!offsets) return;
+                  // Per-row names (pair friction 4): when dataset-provided
+                  // names exist (channel_labels / string coords), draw one
+                  // label per row at its stacking offset — unless rows are
+                  // too dense to read, where the grouped fallback stays.
+                  const names = rowNamesRef.current;
+                  const dprN = window.devicePixelRatio || 1;
+                  const rowPitchPx =
+                    offsets.length >= 2
+                      ? Math.abs(u.valToPos(offsets[0], "y", true) - u.valToPos(offsets[1], "y", true))
+                      : Infinity;
+                  if (names.some((n) => n != null) && rowPitchPx >= 9 * dprN) {
+                    const ctx = u.ctx;
+                    ctx.save();
+                    ctx.font = `${Math.round(9 * dprN)}px Inter,ui-sans-serif,sans-serif`;
+                    ctx.textAlign = "right";
+                    ctx.textBaseline = "middle";
+                    ctx.fillStyle = "#8b949e";
+                    const n = Math.min(names.length, offsets.length);
+                    for (let i = 0; i < n; i++) {
+                      const name = names[i];
+                      if (name == null) continue;
+                      const y = u.valToPos(offsets[i], "y", true);
+                      if (y < u.bbox.top || y > u.bbox.top + u.bbox.height) continue;
+                      ctx.fillText(name.slice(0, 14), u.bbox.left - 6 * dprN, y);
+                    }
+                    ctx.restore();
+                    return;
+                  }
+                  // Grouped fallback: auto-grouped channel labels to the left
+                  // of the Y-axis. Only shown when >= 8 channels are present;
+                  // groups are 4 channels each.
+                  if (series.length < 8) return;
                   const GROUP_SIZE = 4;
                   const nGroups = Math.ceil(series.length / GROUP_SIZE);
                   const ctx = u.ctx;
@@ -1248,11 +1407,18 @@ export function TimeseriesSliceView({
   const displayTransforms = v2Data?.meta?.display_transforms ?? slice?.meta?.display_transforms ?? [];
   const procStatus = v2Data?.meta?.processing ?? slice?.meta?.processing;
   const fidelityNotices: string[] = [];
-  if (channelCapActive) {
+  if (pairChannels && pairChannels.length > 0) {
+    fidelityNotices.push(`showing ${series.length} agent-selected of ${totalChannels} channels`);
+  } else if (channelCapActive) {
     fidelityNotices.push(`showing ${series.length} of ${totalChannels} channels (row-major order)`);
   }
   if (displayTransforms.length > 0) {
-    fidelityNotices.push(`server display: ${displayTransforms.join(", ")} — Y axis is not in native units`);
+    const nativeDisplay = displayTransforms.some((t) => String(t).startsWith("native_offset"));
+    fidelityNotices.push(
+      nativeDisplay
+        ? `server display: ${displayTransforms.join(", ")} — native units, stacked offset`
+        : `server display: ${displayTransforms.join(", ")} — Y axis is not in native units`,
+    );
   }
   if (procStatus?.requested && !procStatus.applied) {
     fidelityNotices.push(`processing failed — rendering raw data: ${procStatus.error ?? "unknown error"}`);

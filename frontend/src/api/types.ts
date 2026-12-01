@@ -42,6 +42,25 @@ export type TensorSummaryDTO = {
 export type TensorMetaDTO = TensorSummaryDTO & {
   available_views: string[];
   coords: CoordSummary[];
+  /** JSON-coerced DataArray attrs (e.g. `channel_labels`: per-channel row names). */
+  attrs?: Record<string, unknown>;
+};
+
+/** Snapshot returned by GET /api/v1/pair/ui (agent-pairing control surface). */
+export type PairUiDTO = {
+  /** Monotonic change counter — bumps on every published state change. */
+  rev: number;
+  selection: SelectionDTO;
+  viewport: { time_range: [number, number] | null };
+  active_tensor: string | null;
+  /** Agent-chosen visible timeseries rows (flat ids, display order), or null. */
+  visible_channels: number[] | null;
+  /** Agent-chosen active view panels (explicit allow-list), or null = all on. */
+  active_views: string[] | null;
+  /** Agent-chosen event-stream overlay set, or null = user's own pins. */
+  event_streams?: string[] | null;
+  /** Per-tensor display params (mode/offset/gain/center). */
+  display: Record<string, { mode: string; offset: number | null; gain: number; center: boolean }>;
 };
 
 export type EventStreamMetaDTO = {
@@ -61,6 +80,8 @@ export type StateDTO = {
   session_id: string;
   active_tensor: string;
   selection: SelectionDTO;
+  /** Server-side visible window (pair mode frames it before a page opens). */
+  viewport?: { time_range: [number, number] | null };
   layout: LayoutDTO;
   tensors: TensorSummaryDTO[];
   events: EventStreamMetaDTO[];

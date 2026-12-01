@@ -267,6 +267,14 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
 
   const timeCoord = tensorQuery.data?.coords.find((c) => c.name === "time");
 
+  // Dataset-provided per-channel row names (pair friction 4): the server's
+  // tensor meta now carries JSON-coerced attrs; `channel_labels` (list of
+  // strings indexed by flat channel id) replaces the generic `Ch N` labels.
+  const channelLabels = useMemo(() => {
+    const raw = tensorQuery.data?.attrs?.["channel_labels"];
+    return Array.isArray(raw) ? raw.map((v) => String(v)) : null;
+  }, [tensorQuery.data]);
+
   // ADR-0011 Phase 1 channel-window: DISABLED. Windowing the FETCH to the visible
   // 16 channels turned instant client-side channel scroll ([ / ]) into a per-scroll
   // server refetch — a regression (the full set used to be fetched once and sliced
@@ -567,6 +575,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         timeWindow={timeWindow}
         dataRange={dataRange}
         rasterData={rasterData}
+        channelLabels={channelLabels}
       />
     ) : (
       <div className="placeholder">Loading…</div>

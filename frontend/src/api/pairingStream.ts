@@ -1,16 +1,27 @@
 /**
- * SSE consumer for the agent-pairing API.
+ * SSE consumer + poll fallback for the agent-pairing API.
  *
  * Subscribes to `/api/v1/stream` and reflects external state mutations
- * (agent injections + selection updates) into the local Zustand store and
- * React Query cache so the browser updates without a reload.
+ * (agent injections + selection/viewport/UI-control updates) into the local
+ * Zustand stores and React Query cache so the browser updates without a
+ * reload. Because proxy chains (vite proxy → port-forward gateways) can
+ * buffer SSE into uselessness, a cheap poll of `GET /api/v1/pair/ui` (a
+ * monotonic `rev` counter + small JSON snapshot) backs it up — the first
+ * poll also applies the server viewport/controls to a freshly opened page.
  *
- * See `docs/log/idea/idea-arash-20260507-160104-478773.md`.
+ * The browser pushes local pans/zooms and tensor switches BACK to the
+ * server (debounced), so an agent's `read_ui()` sees what the user actually
+ * sees. Echo loops are avoided by remembering the last server-side values.
+ *
+ * See `docs/log/idea/idea-arash-20260507-160104-478773.md` and
+ * `docs/log/issue/issue-arash-20261201-212903-584060.md` (frictions 1/6).
  */
 import { useEffect } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import { useSelectionStore } from "../store/selectionStore";
-import type { SelectionDTO } from "./types";
+import { useAppStore } from "../store/appStore";
+import { useEventStreamsStore } from "../store/eventStreamsStore";
+import type { PairUiDTO, SelectionDTO } from "./types";
 
 type ViewportPayload = {
   time_range: [number, number] | null;
@@ -20,13 +31,56 @@ type StreamMessage =
   | { type: "tensor_added"; payload: Record<string, unknown> }
   | { type: "events_added"; payload: Record<string, unknown> }
   | { type: "selection_changed"; payload: SelectionDTO }
-  | { type: "viewport_changed"; payload: ViewportPayload };
+  | { type: "viewport_changed"; payload: ViewportPayload }
+  | { type: "channels_changed"; payload: { channels: number[] | null } }
+  | { type: "views_changed"; payload: { views: string[] | null } }
+  | { type: "event_streams_changed"; payload: { streams: string[] | null } }
+  | { type: "display_changed"; payload: { tensor: string; params: Record<string, unknown> } }
+  | { type: "active_tensor_changed"; payload: { name: string } };
 
 export interface PairingStreamOptions {
   /** Override constructor — useful for tests. Defaults to global EventSource. */
   eventSourceCtor?: typeof EventSource;
   /** Override URL — defaults to `/api/v1/stream`. */
   url?: string;
+  /** Poll interval for the /pair/ui rev fallback (ms); 0 disables. */
+  pollIntervalMs?: number;
+  /** Override fetch — useful for tests. Defaults to global fetch. */
+  fetchFn?: typeof fetch;
+}
+
+/* Last values RECEIVED from the server — used to suppress write-back echoes
+ * (applying a server viewport must not immediately PUT it back). Module
+ * scope: shared by the SSE handler and the poll/write-back effect. */
+let lastServerRange: [number, number] | null = null;
+let lastServerTensor: string | null = null;
+
+const rangesEqual = (
+  a: [number, number] | null,
+  b: [number, number] | null,
+  eps = 1e-6,
+): boolean =>
+  a !== null && b !== null && Math.abs(a[0] - b[0]) < eps && Math.abs(a[1] - b[1]) < eps;
+
+function applyServerViewport(range: [number, number]): void {
+  lastServerRange = [range[0], range[1]];
+  const current = useSelectionStore.getState().timeWindow;
+  if (!rangesEqual(current, lastServerRange)) {
+    useSelectionStore.getState().setTimeWindow([range[0], range[1]]);
+  }
+}
+
+function applyServerActiveTensor(name: string): void {
+  lastServerTensor = name;
+  const app = useAppStore.getState();
+  if (app.selectedTensor !== name) {
+    app.setSelectedTensor(name);
+  }
+}
+
+function invalidateSlices(queryClient: QueryClient): void {
+  queryClient.invalidateQueries({ queryKey: ["slice"] });
+  queryClient.invalidateQueries({ queryKey: ["slice-v2"] });
 }
 
 export function usePairingStream(
@@ -40,12 +94,154 @@ export function usePairingStream(
     const es = new Ctor(url);
     es.onmessage = (ev) => handlePairingMessage(ev.data, queryClient);
     es.onerror = () => {
-      // Browser EventSource auto-reconnects; nothing to do here.
+      // Browser EventSource auto-reconnects; the /pair/ui poll below covers
+      // chains where SSE never gets through at all.
     };
     return () => {
       es.close();
     };
   }, [queryClient, options.eventSourceCtor, options.url]);
+
+  // Poll fallback + boot sync: GET /pair/ui carries a monotonic rev counter.
+  // The FIRST response applies the server's viewport / UI controls (a fresh
+  // page honours what the agent framed); later responses apply only fields
+  // whose VALUES changed between polls, so a user's local pan is never
+  // stomped by a stale server snapshot (frictions 1 + 6).
+  useEffect(() => {
+    const intervalMs = options.pollIntervalMs ?? 2000;
+    if (intervalMs <= 0) return;
+    const doFetch = options.fetchFn ?? (typeof fetch !== "undefined" ? fetch : null);
+    if (!doFetch) return;
+    let prev: PairUiDTO | null = null;
+    let stopped = false;
+    let inflight = false;
+
+    const tick = async () => {
+      if (stopped || inflight) return;
+      inflight = true;
+      try {
+        const resp = await doFetch("/api/v1/pair/ui", { headers: { Accept: "application/json" } });
+        if (!resp.ok) return;
+        const ui = (await resp.json()) as PairUiDTO;
+        if (stopped) return;
+        if (prev !== null && ui.rev === prev.rev) return;
+        applyPairUiDiff(ui, prev, queryClient);
+        prev = ui;
+      } catch {
+        // Server away / proxy hiccup — try again next tick.
+      } finally {
+        inflight = false;
+      }
+    };
+
+    void tick();
+    const timer = setInterval(() => void tick(), intervalMs);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [queryClient, options.pollIntervalMs, options.fetchFn]);
+
+  // Write-back: push the user's local window pans/zooms and tensor switches
+  // to the server (debounced) so `read_ui()` reflects what the user sees.
+  useEffect(() => {
+    const doFetch = options.fetchFn ?? (typeof fetch !== "undefined" ? fetch : null);
+    if (!doFetch) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const unsubWindow = useSelectionStore.subscribe((s, prevState) => {
+      if (!s.hasInitialized || s.timeWindow === prevState.timeWindow) return;
+      if (rangesEqual(s.timeWindow, lastServerRange)) return; // server echo
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        // Re-read at fire time: a server push (e.g. the viewport leg of a
+        // follow_with_window_s) may have superseded the window captured when
+        // this debounce was scheduled — pushing the stale capture would
+        // overwrite the agent's framing on the server.
+        const w = useSelectionStore.getState().timeWindow;
+        if (rangesEqual(w, lastServerRange)) return;
+        lastServerRange = [w[0], w[1]];
+        void doFetch("/api/v1/viewport", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ t_lo: w[0], t_hi: w[1] }),
+        }).catch(() => undefined);
+      }, 400);
+    });
+
+    const unsubTensor = useAppStore.subscribe((s, prevState) => {
+      if (s.selectedTensor === prevState.selectedTensor) return;
+      const name = s.selectedTensor;
+      if (!name || name === lastServerTensor) return; // boot/server-applied
+      lastServerTensor = name;
+      void doFetch("/api/v1/pair/active_tensor", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      }).catch(() => undefined);
+    });
+
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      unsubWindow();
+      unsubTensor();
+    };
+  }, [options.fetchFn]);
+}
+
+/**
+ * Apply a /pair/ui snapshot, diffed against the previously applied one.
+ * `prev === null` is the boot application: viewport + UI controls are taken
+ * from the server wholesale (selection is left to the ["state"] bootstrap).
+ * Exported for unit testing.
+ */
+export function applyPairUiDiff(
+  ui: PairUiDTO,
+  prev: PairUiDTO | null,
+  queryClient: QueryClient,
+): void {
+  const changed = (field: keyof PairUiDTO): boolean =>
+    prev === null || JSON.stringify(ui[field]) !== JSON.stringify(prev[field]);
+
+  if (changed("viewport")) {
+    const range = ui.viewport?.time_range;
+    if (Array.isArray(range) && range.length === 2 &&
+        Number.isFinite(range[0]) && Number.isFinite(range[1])) {
+      applyServerViewport([range[0], range[1]]);
+    }
+  }
+  if (prev !== null && changed("selection") && ui.selection) {
+    // Keep the live window: viewport diffs are handled above; a selection
+    // echo must not re-center and stomp a pan (same rule as App.tsx
+    // selectionMutation.onSuccess).
+    useSelectionStore.getState().initFromDTO(
+      ui.selection,
+      useSelectionStore.getState().timeWindow,
+    );
+  }
+  // Tensor first: setSelectedTensor intentionally resets activeViews, so the
+  // view/channel controls must be applied after it.
+  if (changed("active_tensor") && ui.active_tensor) {
+    applyServerActiveTensor(ui.active_tensor);
+  }
+  if (changed("visible_channels")) {
+    useAppStore.getState().setPairChannels(ui.visible_channels ?? null);
+  }
+  if (changed("active_views")) {
+    useAppStore.getState().setActiveViews(ui.active_views ?? []);
+  }
+  if (changed("event_streams") && ui.event_streams) {
+    // null = agent released control → keep the user's own pin set.
+    useEventStreamsStore.getState().setPinnedStreams(ui.event_streams);
+  }
+  if (prev !== null && changed("display")) {
+    invalidateSlices(queryClient);
+  }
+  if (prev !== null && ui.rev !== prev.rev) {
+    // Something else may have changed too (tensor/event injections bump the
+    // same counter); refreshing ["state"] is cheap and keeps lists current.
+    queryClient.invalidateQueries({ queryKey: ["state"] });
+  }
 }
 
 /** Exported for unit testing. */
@@ -71,18 +267,34 @@ export function handlePairingMessage(raw: string, queryClient: QueryClient): voi
       useSelectionStore.getState().initFromDTO(msg.payload);
       break;
     case "viewport_changed": {
-      // Reuse selectionStore.timeWindow for now (the v2 viewportStore split
-      // is deferred — see issue-arash-20260508-142724-956601.md). Phase 1
-      // already wired setTimeWindow → chart.setScale, so this push reaches
-      // the timeseries + spectrogram x-axes for free. Same reasoning as
-      // selection_changed: setTimeWindow changes safeWindow → slice keys
-      // auto-update; no explicit invalidate needed.
+      // Reuse selectionStore.timeWindow (the v2 viewportStore split is
+      // deferred — see issue-arash-20260508-142724-956601.md). setTimeWindow
+      // changes safeWindow → slice keys auto-update; no explicit invalidate.
       const range = msg.payload?.time_range;
       if (Array.isArray(range) && range.length === 2 &&
           Number.isFinite(range[0]) && Number.isFinite(range[1])) {
-        useSelectionStore.getState().setTimeWindow([range[0], range[1]]);
+        applyServerViewport([range[0], range[1]]);
       }
       break;
     }
+    case "channels_changed":
+      useAppStore.getState().setPairChannels(msg.payload?.channels ?? null);
+      break;
+    case "views_changed":
+      useAppStore.getState().setActiveViews(msg.payload?.views ?? []);
+      break;
+    case "event_streams_changed":
+      if (msg.payload?.streams) {
+        useEventStreamsStore.getState().setPinnedStreams(msg.payload.streams);
+      }
+      break;
+    case "display_changed":
+      // Display transforms are applied server-side inside the slice, keyed
+      // by server state the request body doesn't carry — refetch.
+      invalidateSlices(queryClient);
+      break;
+    case "active_tensor_changed":
+      if (msg.payload?.name) applyServerActiveTensor(msg.payload.name);
+      break;
   }
 }

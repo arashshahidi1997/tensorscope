@@ -66,6 +66,19 @@ class PairContext:
         resp.raise_for_status()
         return resp.json()
 
+    def read_ui(self) -> dict[str, Any]:
+        """Snapshot what the pair session currently shows.
+
+        Returns ``{rev, selection, viewport, active_tensor, visible_channels,
+        active_views, display}``. ``rev`` increments on every state change.
+        The browser pushes its local pans/zooms and tensor switches back to
+        the server, so ``viewport`` / ``active_tensor`` reflect what the user
+        actually sees, not just what the agent last set.
+        """
+        resp = self._client.get("/api/v1/pair/ui")
+        resp.raise_for_status()
+        return resp.json()
+
     # ── mutations ────────────────────────────────────────────────────────
     def add_tensor(
         self,
@@ -172,6 +185,117 @@ class PairContext:
         if t_window is not None:
             body["t_window"] = float(t_window)
         resp = self._client.put("/api/v1/viewport", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_window(self, width_s: float) -> dict[str, Any]:
+        """Set the visible-window WIDTH, keeping the current center.
+
+        Center preference: current viewport midpoint → current cursor → 0.
+        """
+        vp = self.read_viewport().get("time_range")
+        if vp is not None:
+            center = (float(vp[0]) + float(vp[1])) / 2.0
+        else:
+            center = float(self.read_selection().get("time") or 0.0)
+        return self.set_viewport(t_center=max(0.0, center), t_window=float(width_s))
+
+    # ── UI controls (pair-mode; frictions 2/3/5/6) ───────────────────────
+    def set_display(
+        self,
+        tensor: str,
+        *,
+        mode: str = "native",
+        offset: float | None = None,
+        gain: float = 1.0,
+        center: bool = True,
+    ) -> dict[str, Any]:
+        """Per-tensor timeseries display (friction 2).
+
+        ``mode="native"``: traces in data units (µV), optionally per-channel
+        centered, stacked ``offset`` µV apart (default ≈2× the median robust
+        channel scale). ``mode="zscore"``: legacy per-channel z-score with
+        ``offset`` z-units of stacking (default 3.0).
+        """
+        body = {"mode": mode, "offset": offset, "gain": gain, "center": center}
+        resp = self._client.put(f"/api/v1/pair/display/{tensor}", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_channels(self, channels: list[int] | None) -> dict[str, Any]:
+        """Choose which timeseries rows show, top→bottom (friction 3).
+
+        Flat channel ids in display order; ``None`` restores default paging.
+        """
+        resp = self._client.put(
+            "/api/v1/pair/channels",
+            json={"channels": [int(c) for c in channels] if channels is not None else None},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_views(self, views: list[str] | None) -> dict[str, Any]:
+        """Choose which view panels are active (friction 5).
+
+        Explicit allow-list of view ids (e.g. ``["timeseries", "navigator"]``;
+        others: ``spectrogram_live``, ``psd_heatmap``, ``psd_curve``,
+        ``psd_spatial``, ``spatial_map``, ``hypnogram`` …). Hidden panels run
+        no queries — spectrogram/PSD stop computing. ``None`` ⇒ all views on.
+        """
+        resp = self._client.put("/api/v1/pair/views", json={"views": views})
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_active_tensor(self, name: str) -> dict[str, Any]:
+        """Switch the tensor the workspace renders (friction 6).
+
+        When the current viewport falls outside the new tensor's time range,
+        the server reframes to the start of its range (same window width) so
+        the panel never goes blank. Call ``set_views`` AFTER this — switching
+        tensors resets the views allow-list client-side.
+        """
+        resp = self._client.put("/api/v1/pair/active_tensor", json={"name": name})
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_event_streams(self, streams: list[str] | None) -> dict[str, Any]:
+        """Choose which event streams overlay the timeseries (draw order).
+
+        All named streams get pinned (markers + event table); the first
+        becomes the active table stream. ``None`` releases agent control and
+        keeps the user's own pin set. Unknown names → 400 listing them.
+        """
+        resp = self._client.put(
+            "/api/v1/pair/event_streams",
+            json={"streams": [str(s) for s in streams] if streams is not None else None},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def next_event(
+        self, stream: str, *, window_s: float | None = None, wrap: bool = False
+    ) -> dict[str, Any]:
+        """Step the cursor to the next event of ``stream`` and follow with the viewport.
+
+        Returns ``{stepped, event_id, time, n_events, selection, viewport}``.
+        With no later event, ``stepped`` is False and the view is untouched —
+        unless ``wrap=True``, which jumps to the stream's first event.
+        """
+        return self._event_step(stream, "next", window_s, wrap)
+
+    def prev_event(
+        self, stream: str, *, window_s: float | None = None, wrap: bool = False
+    ) -> dict[str, Any]:
+        """Step the cursor to the previous event of ``stream`` (wrap → last event)."""
+        return self._event_step(stream, "prev", window_s, wrap)
+
+    def _event_step(
+        self, stream: str, direction: str, window_s: float | None, wrap: bool = False
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            "/api/v1/pair/event_step",
+            json={"stream": stream, "direction": direction, "window_s": window_s, "wrap": wrap},
+        )
         resp.raise_for_status()
         return resp.json()
 
