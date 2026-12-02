@@ -417,8 +417,10 @@ export function TimeseriesSliceView({
     timeAxisModeRef.current = timeAxisMode;
     const chart = chartRef.current;
     if (chart) {
+      // No unit in the event label: each tick carries its own ("94.8 ms",
+      // "1.2 s"), and a fixed "(s)" reads wrong at ms zoom (D4R nit).
       (chart.axes[0] as { label?: string }).label =
-        timeAxisMode === "event" ? "Time from event (s)" : "Time (s)";
+        timeAxisMode === "event" ? "Time from event" : "Time (s)";
       chart.redraw();
     }
   }, [timeAxisMode]);
@@ -967,6 +969,26 @@ export function TimeseriesSliceView({
                   const anchor =
                     timeAxisModeRef.current === "event" ? selectionTimeRef.current ?? 0 : 0;
                   return vals.map((v) => formatRelativeTime(v - anchor));
+                },
+                // Snap tick POSITIONS to round values relative to the anchor:
+                // uPlot grids ticks on the absolute scale, so event-relative
+                // ticks otherwise read −5.2 / 94.8 ms instead of 0 / 100 ms
+                // (D4R nit). With anchor 0 this reproduces the default grid.
+                splits: (
+                  _u: uPlot,
+                  _axisIdx: number,
+                  scaleMin: number,
+                  scaleMax: number,
+                  foundIncr: number,
+                ) => {
+                  const anchor =
+                    timeAxisModeRef.current === "event" ? selectionTimeRef.current ?? 0 : 0;
+                  if (!(foundIncr > 0)) return [scaleMin, scaleMax];
+                  const first = Math.ceil((scaleMin - anchor) / foundIncr - 1e-9);
+                  const last = Math.floor((scaleMax - anchor) / foundIncr + 1e-9);
+                  const out: number[] = [];
+                  for (let i = first; i <= last; i++) out.push(anchor + i * foundIncr);
+                  return out;
                 },
               },
               isRaster
