@@ -143,6 +143,18 @@ class PairContext:
         resp.raise_for_status()
         return resp.json()
 
+    def set_time_offset(self, tensor: str, offset_s: float) -> dict[str, Any]:
+        """View ``tensor`` shifted by ``offset_s`` on the shared time axis
+        (0 clears). Event-align two days:
+        ``set_time_offset("pair ses-14", t14_event - t10_event)`` — the
+        ses-14 lane then shows its event in the same window as ses-10's.
+        """
+        resp = self._client.put(
+            f"/api/v1/pair/time_offset/{tensor}", json={"offset_s": offset_s}
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     def set_sidebar(self, tab: str) -> dict[str, Any]:
         """Point the user's sidebar at a tab: "explore", "graph", "tensors",
         "events" (the event table) or "pipeline"."""
@@ -478,6 +490,7 @@ def _cdp_screenshot(
         ) from exc
 
     import json as _json
+    import threading as _threading
     import time as _time
     import urllib.request as _url
 
@@ -514,6 +527,14 @@ def _cdp_screenshot(
                 break
         if not ws_browser:
             raise RuntimeError("no DevTools endpoint within 30 s")
+        # Keep draining stderr in the background: once we stop reading, a
+        # chatty chromium fills the 64 KB pipe and BLOCKS on write — the
+        # browser then stalls and every CDP call times out (that env-specific
+        # "TimeoutError after 60 s" failure mode).
+        _threading.Thread(
+            target=lambda: [None for _ in iter(proc.stderr.readline, "")],
+            daemon=True,
+        ).start()
         port = ws_browser.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[1]
 
         # Find the page target's own ws endpoint.
@@ -531,7 +552,12 @@ def _cdp_screenshot(
                 msg_id += 1
                 ws.send(_json.dumps({"id": msg_id, "method": method, "params": params or {}}))
                 while True:
-                    reply = _json.loads(ws.recv(timeout=60))
+                    try:
+                        reply = _json.loads(ws.recv(timeout=60))
+                    except TimeoutError as exc:
+                        raise RuntimeError(
+                            f"CDP {method}: no reply within 60 s"
+                        ) from exc
                     if reply.get("id") == msg_id:
                         if "error" in reply:
                             raise RuntimeError(f"CDP {method}: {reply['error']}")

@@ -168,6 +168,10 @@ class ServerState:
     # agent-fed recording reads in true amplitudes without a set_display per
     # tensor (D4R round 3 #7). Explicit display_params always win.
     pair_mode: bool = False
+    # Per-tensor view-time offsets (round 4 #1): slice requests for tensor T
+    # read T at [t0+offset, t1+offset] and return time coords shifted back,
+    # so another session's tensor can ride the shared axis event-aligned.
+    time_offsets: dict[str, float] = field(default_factory=dict)
     # Agent-chosen grid preset + per-slot tensor routing (friction 4:
     # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
     grid_layout: str | None = None
@@ -268,6 +272,7 @@ class ServerState:
             grid_layout=self.grid_layout,
             panel_tensors=dict(self.panel_tensors),
             available_views=avail,
+            time_offsets=dict(self.time_offsets),
         )
 
     def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
@@ -346,6 +351,17 @@ class ServerState:
             "layout_changed",
             {"grid_layout": self.grid_layout, "panel_tensors": dict(self.panel_tensors)},
         )
+
+    def set_time_offset(self, tensor: str, offset_s: float) -> float:
+        """Set (or clear, with 0) a tensor's view-time offset (round 4 #1)."""
+        self.get_node(tensor)  # KeyError → 404 on unknown tensor
+        off = float(offset_s)
+        if off == 0.0:
+            self.time_offsets.pop(tensor, None)
+        else:
+            self.time_offsets[tensor] = off
+        self.publish("time_offset_changed", {"tensor": tensor, "offset_s": off})
+        return off
 
     def set_sidebar_tab(self, tab: str) -> str:
         """Point the user's sidebar at a tab (friction 2: event table)."""
@@ -715,6 +731,7 @@ class ServerState:
             masked,
             self.processing.model_dump_json(),
             display.model_dump_json() if display is not None else "",
+            float(self.time_offsets.get(name, 0.0)),
         )
 
     def _prepare_slice(
@@ -879,11 +896,32 @@ class ServerState:
             if request.view_type == "timeseries"
             else None
         )
+        # Round 4 #1: a per-tensor view-time offset reads the tensor at the
+        # shared-axis window shifted into ITS clock, then shifts the returned
+        # time coords back — event-aligned day lanes. event_average is exempt
+        # (it anchors on the tensor's own event streams, same clock).
+        offset = float(self.time_offsets.get(name, 0.0))
+        if offset != 0.0:
+            shifted_sel = request.selection.model_copy(
+                update={"time": float(request.selection.time) + offset}
+            )
+            shifted_range = (
+                (float(request.time_range[0]) + offset, float(request.time_range[1]) + offset)
+                if request.time_range is not None
+                else None
+            )
+            request = request.model_copy(
+                update={"selection": shifted_sel, "time_range": shifted_range}
+            )
         sliced = apply_slice_request(
             data, request, processing=None, masked_ids=masked_ids,
             lod_provider=lod_provider, channel_scale=channel_scale,
             display=self._display_for(name),
         )
+        if offset != 0.0 and "time" in sliced.coords:
+            sliced = sliced.assign_coords(
+                time=np.asarray(sliced.coords["time"].values, dtype=float) - offset
+            )
         # Bandpass is applied inside apply_slice_request (before downsample /
         # zscore); it stashes its provenance here. Pop so it never leaks to
         # the client in the Arrow attrs.

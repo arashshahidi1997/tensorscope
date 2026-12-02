@@ -62,3 +62,24 @@ export function describeSliceFidelity(
   }
   return `${formatRate(effectiveFs)} shown (native rate unknown) · ${units}`;
 }
+
+/**
+ * Per-row stacking offset (display units) from the server's
+ * display_transforms provenance — `native_offset(offset=U, …)` or
+ * `zscore_offset(scale=U)`. Null when no stacked transform ran. Used to
+ * re-stack agent-picked rows onto consecutive slots (sparse picks otherwise
+ * keep index-sized gaps).
+ */
+export function parseRowOffsetUnits(transforms: readonly unknown[]): number | null {
+  for (const t of transforms) {
+    const str = String(t);
+    const m =
+      /^native_offset\(offset=([-+0-9.eE]+)/.exec(str) ??
+      /^zscore_offset\(scale=([-+0-9.eE]+)\)/.exec(str);
+    if (m) {
+      const v = parseFloat(m[1]);
+      if (Number.isFinite(v)) return v;
+    }
+  }
+  return null;
+}

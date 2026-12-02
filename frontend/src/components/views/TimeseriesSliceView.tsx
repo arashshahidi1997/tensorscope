@@ -24,7 +24,7 @@ import { COINCIDENCE_COLOR } from "./eventStreamColors";
 import { resolveEventSpan } from "./eventFilterLogic";
 import { restackBandpassToRawMean } from "./timeseriesBandpass";
 import { seriesKeyFlatId } from "./timeseriesMask";
-import { describeSliceFidelity } from "./sliceFidelity";
+import { describeSliceFidelity, parseRowOffsetUnits } from "./sliceFidelity";
 
 const COLORS = ["#d3ff68", "#73d2de", "#ff9770", "#c492ff", "#f4d35e", "#8bd450", "#ff6b9d", "#a8e6cf"];
 
@@ -571,6 +571,25 @@ export function TimeseriesSliceView({
           .filter((i) => i >= 0 && i < visible.length)
           .map((i) => visible[i])
           .slice(0, PAIR_MAX_ROWS);
+      }
+      // Even spacing (D4R round 4 #5a): the server stacks ALL channels, so a
+      // sparse pick keeps index-sized gaps. Re-stack the chosen rows onto
+      // consecutive slots by removing each row's served offset and applying
+      // its picked-position offset (stack formula: +(count−1−idx)·u).
+      const u = parseRowOffsetUnits(
+        v2Data?.meta?.display_transforms ?? slice?.meta?.display_transforms ?? [],
+      );
+      if (picked.length > 0 && u != null && picked.length !== visible.length) {
+        const N = visible.length;
+        const M = picked.length;
+        picked = picked.map((s, j) => {
+          const i = visible.indexOf(s);
+          const shift = (i - j + M - N) * u;
+          if (!(Math.abs(shift) > 0)) return s;
+          const vals = new Float32Array(s.values.length);
+          for (let k = 0; k < vals.length; k++) vals[k] = s.values[k] + shift;
+          return { ...s, values: vals };
+        });
       }
       if (picked.length > 0) {
         cap = picked;

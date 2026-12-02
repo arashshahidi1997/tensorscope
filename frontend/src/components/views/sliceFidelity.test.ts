@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeSliceFidelity } from "./sliceFidelity";
+import { describeSliceFidelity, parseRowOffsetUnits } from "./sliceFidelity";
 
 /** Uniform time axis helper: n samples at fs Hz. */
 function timesAt(fs: number, n: number): number[] {
@@ -40,5 +40,18 @@ describe("describeSliceFidelity — the plausible-but-wrong-display guard", () =
     expect(describeSliceFidelity([], 1250, "uV")).toBeNull();
     expect(describeSliceFidelity([0.5], 1250, "uV")).toBeNull();
     expect(describeSliceFidelity([1.0, 1.0], 1250, "uV")).toBeNull(); // zero span
+  });
+});
+
+describe("parseRowOffsetUnits", () => {
+  it("reads the native offset", () => {
+    expect(parseRowOffsetUnits(["native_offset(offset=812.5, gain=1.0)"])).toBe(812.5);
+  });
+  it("reads the zscore scale", () => {
+    expect(parseRowOffsetUnits(["zscore_offset(scale=3.0)"])).toBe(3);
+  });
+  it("returns null when no stacked transform ran", () => {
+    expect(parseRowOffsetUnits(["bandpass(1,4)"])).toBeNull();
+    expect(parseRowOffsetUnits([])).toBeNull();
   });
 });

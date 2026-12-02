@@ -257,9 +257,14 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   );
   const hasSpectrogramLive = effectiveActiveViews.includes("spectrogram_live");
   const hasEventAverage = effectiveActiveViews.includes("event_average");
-  // Multi-probe duplicate lanes (Track C2/C3) are only live in the probe-lanes layout.
-  const hasTimeseriesNpx = multiProbeLayout;
-  const hasSpectrogramNpx = multiProbeLayout;
+  // Multi-probe duplicate lanes (Track C2/C3) are only live in the probe-lanes
+  // layout. With an EXPLICIT view list (agent set_views / user toggles), a
+  // lane shows only when its slot id is listed — so an agent can run two
+  // timeseries lanes without the spectrogram row (D4R round 4 #2/#3).
+  const hasTimeseriesNpx =
+    multiProbeLayout && (activeViews.length === 0 || activeViews.includes("timeseries_npx"));
+  const hasSpectrogramNpx =
+    multiProbeLayout && (activeViews.length === 0 || activeViews.includes("spectrogram_npx"));
 
   // Detect if the active tensor supports ortho-slicing (4D: time, freq, AP, ML)
   const tensorDims = tensorQuery.data?.dims ?? activeTensorSummary?.dims ?? [];

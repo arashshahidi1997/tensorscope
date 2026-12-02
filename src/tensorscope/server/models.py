@@ -1025,6 +1025,20 @@ class PairLayoutDTO(BaseModel):
     panel_tensors: dict[str, str] | None = None
 
 
+class PairTimeOffsetDTO(BaseModel):
+    """PUT /pair/time_offset/{tensor} — view this tensor shifted by offset_s.
+
+    Day-comparison lanes (round 4 #1): sessions never share absolute time, so
+    a lane routed at another day's tensor showed nothing. With an offset, a
+    request for window [t0, t1] reads the tensor at [t0+offset, t1+offset]
+    and the returned time coords are shifted back — the tensor behaves as if
+    it lived on the shared axis. Event-align two days by setting
+    ``offset_s = other_day_event_t - this_day_event_t``. ``0`` clears.
+    """
+
+    offset_s: float = 0.0
+
+
 class PairSidebarDTO(BaseModel):
     """PUT /pair/sidebar — point the user's sidebar at a tab (e.g. the event
     table) so the agent can bring a non-grid panel on screen."""
@@ -1059,3 +1073,5 @@ class PairUiDTO(BaseModel):
     # e.g. spatial_map is inapplicable to a (time, channel) tensor instead
     # of silently listing it as active (D4R round-2 (c)).
     available_views: list[str] | None = None
+    # Per-tensor view-time offsets (round 4 #1 — event-aligned day lanes).
+    time_offsets: dict[str, float] = Field(default_factory=dict)

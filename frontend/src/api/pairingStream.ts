@@ -43,7 +43,8 @@ type StreamMessage =
   | {
       type: "layout_changed";
       payload: { grid_layout: string | null; panel_tensors: Record<string, string> };
-    };
+    }
+  | { type: "time_offset_changed"; payload: { tensor: string; offset_s: number } };
 
 export interface PairingStreamOptions {
   /** Override constructor — useful for tests. Defaults to global EventSource. */
@@ -229,11 +230,12 @@ function applyServerLayout(
   ) {
     app.setGridLayout(gridLayout as (typeof GRID_LAYOUT_IDS)[number]);
   }
-  if (panelTensors && Object.keys(panelTensors).length > 0) {
-    const setPanel = useAppStore.getState().setPanelTensor;
-    for (const [slot, tensor] of Object.entries(panelTensors)) {
-      setPanel(slot, tensor);
-    }
+  if (panelTensors) {
+    // REPLACE the override map wholesale: setGridLayout seeds probe-lane
+    // defaults (e.g. "neuropixels") that don't exist in agent-fed sessions
+    // and left unrouted slots erroring (D4R round 4 #2). The agent's map is
+    // the whole routing; unrouted slots fall back to the active tensor.
+    useAppStore.setState({ panelTensorOverrides: { ...panelTensors } });
   }
 }
 
@@ -292,6 +294,9 @@ export function applyPairUiDiff(
   }
   if (changed("sidebar_tab") && ui.sidebar_tab) {
     applyServerSidebarTab(ui.sidebar_tab);
+  }
+  if (prev !== null && changed("time_offsets")) {
+    invalidateSlices(queryClient);
   }
   if (prev !== null && ui.rev !== prev.rev) {
     // Something else may have changed too (tensor/event injections bump the
@@ -364,6 +369,10 @@ export function handlePairingMessage(raw: string, queryClient: QueryClient): voi
       break;
     case "layout_changed":
       applyServerLayout(msg.payload?.grid_layout, msg.payload?.panel_tensors);
+      break;
+    case "time_offset_changed":
+      // The offset is applied server-side inside the slice; refetch.
+      invalidateSlices(queryClient);
       break;
   }
 }

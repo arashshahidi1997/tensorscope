@@ -69,6 +69,8 @@ export type PairUiDTO = {
   grid_layout?: string | null;
   /** Agent-chosen per-slot tensor routing (slot id → tensor name). */
   panel_tensors?: Record<string, string>;
+  /** Per-tensor view-time offsets (event-aligned day lanes). */
+  time_offsets?: Record<string, number>;
 };
 
 export type EventStyleDTO = {

@@ -26,6 +26,7 @@ from tensorscope.server.models import (
     PairEventStreamsDTO,
     PairLayoutDTO,
     PairSidebarDTO,
+    PairTimeOffsetDTO,
     PairUiDTO,
     PairViewsDTO,
     SelectionDTO,
@@ -68,6 +69,20 @@ def put_layout(body: PairLayoutDTO, session: SessionState = SessionStateDep) -> 
     """Set the grid preset and/or per-slot tensor routing (multi-probe lanes)."""
     _, state = session
     state.set_pair_layout(body.grid_layout, body.panel_tensors)
+    return state.pair_ui_dto()
+
+
+@router.put(
+    "/time_offset/{tensor}",
+    response_model=PairUiDTO,
+    responses={404: {"model": ApiErrorDTO}},
+)
+def put_time_offset(
+    tensor: str, body: PairTimeOffsetDTO, session: SessionState = SessionStateDep
+) -> PairUiDTO:
+    """Set (0 clears) a tensor's view-time offset — event-aligned day lanes."""
+    _, state = session
+    state.set_time_offset(tensor, body.offset_s)
     return state.pair_ui_dto()
 
 

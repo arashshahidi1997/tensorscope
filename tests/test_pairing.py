@@ -1071,3 +1071,51 @@ def test_add_track_accepts_list_state_names() -> None:
     client.put("/api/v1/selection", json={"time": 0.0, "freq": 0.0, "ap": 0, "ml": 0})
     r = ctx.next_event("ripples", state="NREM")
     assert r["stepped"] is True
+
+
+def test_time_offset_shifts_slice_window() -> None:
+    """Round 4 #1: a per-tensor view-time offset reads the tensor at the
+    shared-axis window shifted into its own clock, returning shifted-back
+    time coords — event-aligned day lanes."""
+    rng = np.random.default_rng(3)
+    # "ses-14"-style tensor living at absolute 100–101 s.
+    late = xr.DataArray(
+        rng.normal(0.0, 10.0, size=(1000, 2)).astype(np.float32),
+        dims=("time", "channel"),
+        coords={"time": 100.0 + np.arange(1000) / 1000.0, "channel": np.arange(2)},
+        name="late",
+    )
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    ctx.add_tensor("late", late)
+
+    body = {
+        "view_type": "timeseries",
+        "selection": {"time": 0.25, "freq": 0.0, "ap": 0, "ml": 0, "channel": None},
+        "time_range": [0.2, 0.4],
+        "max_points": 10_000,
+        "downsample": "none",
+    }
+    # Without an offset the shared-axis window misses the tensor entirely.
+    assert client.post("/api/v1/tensors/late/slice", json=body).status_code == 400
+
+    ui = ctx.set_time_offset("late", 100.0)
+    assert ui["time_offsets"]["late"] == pytest.approx(100.0)
+    resp = client.post("/api/v1/tensors/late/slice", json=body)
+    assert resp.status_code == 200, resp.text
+    times = [
+        c for c in resp.json()["meta"]["coords"] if c["name"] == "time"
+    ][0]
+    # Returned time coords live on the SHARED axis (0.2–0.4), not 100.2–100.4.
+    assert times["min"] == pytest.approx(0.2, abs=1e-3)
+    assert times["max"] == pytest.approx(0.4, abs=1e-3)
+
+    # Clearing restores the original behaviour (and the cache key separates).
+    ctx.set_time_offset("late", 0.0)
+    assert client.post("/api/v1/tensors/late/slice", json=body).status_code == 400
+    assert "late" not in ctx.read_ui()["time_offsets"]
+
+    # Unknown tensor → 404.
+    assert client.put(
+        "/api/v1/pair/time_offset/nope", json={"offset_s": 1.0}
+    ).status_code == 404
