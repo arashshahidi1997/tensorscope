@@ -1518,6 +1518,45 @@ export function TimeseriesSliceView({
           ))}
         </div>
       )}
+      {/* Event-stream legend: a wrap strip ABOVE the plot, not an overlay —
+          it used to float over the traces' top-right and ellipsize long
+          stream names (D4R nit, 2026-12-02). Full names, no occlusion. */}
+      {eventsByStream && eventsByStream.size > 0 && streamColors && (
+        <div
+          className="ts-event-legend"
+          aria-label="Event stream legend"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "2px 12px",
+            padding: "2px 8px",
+            fontSize: 10,
+            lineHeight: "14px",
+            color: "#c9d1d9",
+            flex: "0 0 auto",
+          }}
+        >
+          {Array.from(eventsByStream.keys()).map((name) => (
+            <span
+              key={name}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              title={name}
+            >
+              <span
+                style={{
+                  width: 9,
+                  height: 9,
+                  borderRadius: 2,
+                  background: streamColors.get(name) ?? "#ffb432",
+                  flex: "0 0 auto",
+                }}
+              />
+              <span style={{ whiteSpace: "nowrap" }}>{name}</span>
+            </span>
+          ))}
+        </div>
+      )}
       <div
         className="uplot-crosshair-host"
         style={{ position: "relative", flex: 1, minHeight: 0 }}
@@ -1566,47 +1605,6 @@ export function TimeseriesSliceView({
           )}
         {isRaster && rasterRange && (
           <ColorScaleOverlay colormap="viridis" min={rasterRange[0]} max={rasterRange[1]} label="amp" />
-        )}
-        {eventsByStream && eventsByStream.size > 0 && streamColors && (
-          <div
-            className="ts-event-legend"
-            aria-label="Event stream legend"
-            style={{
-              position: "absolute",
-              top: 4,
-              right: 6,
-              display: "flex",
-              flexDirection: "column",
-              gap: 2,
-              padding: "3px 6px",
-              borderRadius: 4,
-              background: "rgba(13,17,23,0.66)",
-              pointerEvents: "none",
-              fontSize: 10,
-              maxWidth: 180,
-            }}
-          >
-            {Array.from(eventsByStream.keys()).map((name) => (
-              <span
-                key={name}
-                style={{ display: "flex", alignItems: "center", gap: 5, color: "#c9d1d9" }}
-                title={name}
-              >
-                <span
-                  style={{
-                    width: 9,
-                    height: 9,
-                    borderRadius: 2,
-                    background: streamColors.get(name) ?? "#ffb432",
-                    flex: "0 0 auto",
-                  }}
-                />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {name}
-                </span>
-              </span>
-            ))}
-          </div>
         )}
       </div>
       {dataRange && timeWindow && selection && (

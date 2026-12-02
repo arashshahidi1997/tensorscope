@@ -9,7 +9,7 @@ import { useCallback, useMemo, type ReactNode } from "react";
 import { useLayoutStore } from "../../store/layoutStore";
 import { useAppStore } from "../../store/appStore";
 import { VIEW_DESCRIPTORS } from "../../registry/viewRegistry";
-import { GRID_LAYOUTS, DEFAULT_SLOT_LAYOUT, isRowActive, getOverflowViews, slotKey } from "./viewGridLayout";
+import { GRID_LAYOUTS, DEFAULT_SLOT_LAYOUT, isRowActive, getOverflowViews, slotBasisPct, slotKey } from "./viewGridLayout";
 import { resolveTensorForSlot } from "./useWorkspaceData";
 import { ViewPanel } from "./ViewPanel";
 
@@ -104,10 +104,13 @@ export function ViewGrid({
                   return <div key={key} style={{ display: "none" }} />;
                 }
 
+                // Active slots reclaim hidden siblings' width (slotBasisPct)
+                // so a row reduced to one visible view fills the row instead
+                // of stranding an empty column.
                 const slotStyle: React.CSSProperties = isMaximized
                   ? { flex: "1 1 100%" }
                   : isActive
-                    ? { flex: `0 0 ${slot.widthFraction * 100}%` }
+                    ? { flex: `0 0 ${slotBasisPct(row, slot, activeSet)}%` }
                     : {};
 
                 const slotClassName = `view-slot${!isActive && !maximizedView ? " view-slot--hidden" : ""}`;
