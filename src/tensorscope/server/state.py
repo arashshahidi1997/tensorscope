@@ -163,6 +163,11 @@ class ServerState:
     # Agent-chosen sidebar tab (None = never touched). Friction 2: lets the
     # pair agent surface non-grid panels (the event table lives in a tab).
     sidebar_tab: str | None = None
+    # True when the server runs under ``serve --pair`` (shared session).
+    # Pair sessions default µV-labelled tensors to the NATIVE display so an
+    # agent-fed recording reads in true amplitudes without a set_display per
+    # tensor (D4R round 3 #7). Explicit display_params always win.
+    pair_mode: bool = False
     # Agent-chosen grid preset + per-slot tensor routing (friction 4:
     # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
     grid_layout: str | None = None
@@ -241,6 +246,12 @@ class ServerState:
     # ── agent-pairing control surface (/pair router) ─────────────────────
     def pair_ui_dto(self) -> PairUiDTO:
         """Snapshot of the agent-drivable UI state + the change counter."""
+        avail: list[str] | None = None
+        try:
+            node = self.get_node(self.app_state.active_tensor)
+            avail = list(available_views(node.data))
+        except Exception:
+            avail = None
         return PairUiDTO(
             rev=self._rev,
             selection=SelectionDTO.from_selection(self.app_state.selection),
@@ -256,6 +267,7 @@ class ServerState:
             sidebar_tab=self.sidebar_tab,
             grid_layout=self.grid_layout,
             panel_tensors=dict(self.panel_tensors),
+            available_views=avail,
         )
 
     def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
@@ -383,6 +395,21 @@ class ServerState:
         self.event_streams = streams
         self.publish("event_streams_changed", {"streams": streams})
         return streams
+
+    def _display_for(self, name: str) -> PairDisplayDTO | None:
+        """Effective display params for a tensor: explicit set_display wins;
+        in pair mode, a tensor whose ``units`` attr is a voltage defaults to
+        the native display (true amplitudes) instead of the z-score stack."""
+        explicit = self.display_params.get(name)
+        if explicit is not None or not self.pair_mode:
+            return explicit
+        try:
+            units = str(self.get_node(name).data.attrs.get("units", "")).lower()
+        except Exception:
+            return None
+        if units in ("uv", "µv", "mv", "v", "microvolts", "millivolts", "volts"):
+            return PairDisplayDTO(mode="native", offset=None, gain=1.0, center=True)
+        return None
 
     def set_display_params(self, tensor: str, params: PairDisplayDTO) -> PairDisplayDTO:
         """Set the per-tensor timeseries display mode (KeyError → 404 if unknown).
@@ -673,7 +700,7 @@ class ServerState:
         distinguish entries that legitimately coexist within one epoch.
         """
         masked = tuple(self.channel_masks.get(name, []))
-        display = self.display_params.get(name)
+        display = self._display_for(name)
         return (
             name,
             request.model_dump_json(),
@@ -749,7 +776,7 @@ class ServerState:
                 if native_fs is not None and effective_fs is not None and effective_fs > 0
                 else None
             )
-            display = self.display_params.get(name)
+            display = self._display_for(name)
             units = source.attrs.get("units")
             self.slice_fidelity[name] = PairFidelityDTO(
                 view_type=request.view_type,
@@ -847,7 +874,7 @@ class ServerState:
         sliced = apply_slice_request(
             data, request, processing=None, masked_ids=masked_ids,
             lod_provider=lod_provider, channel_scale=channel_scale,
-            display=self.display_params.get(name),
+            display=self._display_for(name),
         )
         # Bandpass is applied inside apply_slice_request (before downsample /
         # zscore); it stashes its provenance here. Pop so it never leaks to

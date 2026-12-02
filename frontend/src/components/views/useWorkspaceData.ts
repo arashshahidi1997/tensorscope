@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import {
+  coordNativeFs,
   makeDefaultSliceRequest,
   makeNavigatorRequest,
   makePSDLiveRequest,
@@ -176,7 +177,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const timeseriesBaseReq =
     inspectWindowOk
       ? makeInspectTimeseriesRequest(selectionDraft, safeWindow)
-      : makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth);
+      : makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord));
 
   // Contract-v2 is the only data path. Each view's query returns the
   // pre-extracted shape the view consumes directly (no v1 long-format decode).
@@ -321,7 +322,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const timeseriesNpxV2Query = useV2TimeseriesQuery(
     tensorFor("timeseries_npx"),
     flags.hasTimeseriesNpx
-      ? makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth)
+      ? makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord))
       : null,
     "TimeseriesNpx",
   );

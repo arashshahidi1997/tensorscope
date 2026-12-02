@@ -561,10 +561,24 @@ code, pre, .topbar-chip, .meta-row, .val, .coord-row {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 4px;
+  /* The floating toolbar covers the last ~1 s of traces (D4R round 3 nit):
+   * keep it chromeless and faded while the pointer is elsewhere so the data
+   * stays readable beneath; hover/focus restores the full panel (background,
+   * border, blur). The blur must live only in the hover state — a blurred
+   * backdrop smears the traces even at low element opacity. */
+  background: transparent;
+  opacity: 0.35;
+  transition: opacity 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.ts-toolbar:hover,
+.ts-toolbar:focus-within {
+  opacity: 1;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border-color: var(--border);
   backdrop-filter: blur(4px);
 }
 

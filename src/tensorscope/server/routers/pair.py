@@ -200,6 +200,12 @@ def post_event_step(
 
     t = float(row[stream.time_col])
     event_id = str(row[stream.id_col])
+    # Full attribute row for the agent's narration (JSON-coerced like the
+    # events-window endpoint; pandas/numpy scalars become plain values).
+    record = {
+        str(k): (v.item() if hasattr(v, "item") else v)
+        for k, v in row.to_dict().items()
+    }
 
     selection = SelectionDTO.from_selection(state.app_state.selection)
     selection = selection.model_copy(update={"time": max(0.0, t)})
@@ -225,6 +231,7 @@ def post_event_step(
         n_matching=n_matching,
         where=body.where,
         state=body.state,
+        record=record,
         selection=updated,
         viewport=viewport,
     )

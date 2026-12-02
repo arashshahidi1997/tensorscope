@@ -500,6 +500,17 @@ export function timeseriesPointBudget(pixelWidth?: number): number {
   return Math.min(MAX_POINT_BUDGET, Math.max(MIN_POINT_BUDGET, budget));
 }
 
+/** Native sampling rate estimated from a time coord summary, or null. */
+export function coordNativeFs(
+  timeCoord?: { length: number; min: number | string | null; max: number | string | null } | null,
+): number | null {
+  if (!timeCoord || timeCoord.length < 2) return null;
+  const { min, max } = timeCoord;
+  if (typeof min !== "number" || typeof max !== "number" || !(max > min)) return null;
+  const fs = (timeCoord.length - 1) / (max - min);
+  return Number.isFinite(fs) && fs > 0 ? fs : null;
+}
+
 /**
  * LOD tile width (seconds) for a window of `durationS`. A power-of-two-seconds
  * grid: the tile depends only on the zoom level (window duration), not the
@@ -575,6 +586,7 @@ export function makeDefaultSliceRequest(
   selection: SelectionDTO,
   timeWindow: [number, number] = [Math.max(0, selection.time - 1), selection.time + 1],
   pixelWidth?: number,
+  nativeFs?: number | null,
 ): TensorSliceRequestDTO {
   switch (viewType) {
     case "spatial_map":
@@ -634,7 +646,19 @@ export function makeDefaultSliceRequest(
       // LOD-aware (P6): point budget scales with the viewport pixel width and
       // the window is snapped to the LOD-tile grid, so a sub-tile pan reuses
       // the same key (cache hit against the server LOD ladder, P2).
+      //
+      // Ripple-band fidelity (D4R round 3 #1): the pixel budget alone caps a
+      // ~10 s overscan buffer near ~200 Hz, which erases 120–250 Hz ripples
+      // even as a min/max envelope. Whenever the snapped window's FULL-RATE
+      // sample count fits the hard cap (16384 ≈ 13 s @ 1250 Hz), raise the
+      // budget to it so short review windows are served at native rate; wider
+      // windows keep the envelope.
       const snapped = snapWindowToLodTiles(timeWindow);
+      let budget = timeseriesPointBudget(pixelWidth);
+      if (typeof nativeFs === "number" && Number.isFinite(nativeFs) && nativeFs > 0) {
+        const nativeSamples = Math.ceil((snapped[1] - snapped[0]) * nativeFs) + 1;
+        if (nativeSamples <= MAX_POINT_BUDGET) budget = Math.max(budget, nativeSamples);
+      }
       return {
         view_type: viewType,
         // Pin time to the (snapped) window start — same window-bound invariant
@@ -643,7 +667,7 @@ export function makeDefaultSliceRequest(
         // stable under both cursor moves and sub-tile pans.
         selection: { ...selection, time: snapped[0] },
         time_range: snapped,
-        max_points: timeseriesPointBudget(pixelWidth),
+        max_points: budget,
         downsample: "minmax",
       };
     }

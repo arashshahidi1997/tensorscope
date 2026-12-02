@@ -77,6 +77,7 @@ def create_app(
         dataset_dir=dataset_dir,
     )
     app = FastAPI(title=title, version="0.2.0")
+    base_state.pair_mode = bool(pair_mode)
     app.state.session_manager = SessionManager(base_state, pair_mode=pair_mode)
     app.state.pair_mode = pair_mode
 

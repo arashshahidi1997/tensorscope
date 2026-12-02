@@ -816,7 +816,8 @@ def test_pair_ui_reports_slice_fidelity() -> None:
     assert fid["native_fs"] == pytest.approx(1250.0)
     assert fid["effective_fs"] == pytest.approx(1250.0, rel=0.02)
     assert fid["decimation"] == pytest.approx(1.0, rel=0.02)
-    assert fid["display_mode"] == "zscore"
+    # Pair mode + units="uV" ⇒ the native display is the DEFAULT (round 3 #7).
+    assert fid["display_mode"] == "native"
 
     # Budget-capped serve → decimation reported > 1 (coarse display is
     # VISIBLE in the read-back, not merely plausible on screen).
@@ -989,3 +990,62 @@ def test_pair_layout_control() -> None:
     assert "depth_map" in resp.json()["message"]
     resp = client.put("/api/v1/pair/layout", json={"grid_layout": "bogus"})
     assert resp.status_code == 422
+
+
+def test_pair_mode_defaults_uv_tensors_to_native_display() -> None:
+    """Round 3 #7: in pair mode a units='uV' tensor renders native by default;
+    an explicit set_display still wins; non-voltage tensors stay z-scored."""
+    da = _channel_tensor()  # units="uV"
+    client = TestClient(create_app(da, tensor_name="lfp", pair_mode=True))
+    ctx = PairContext(client=client)
+
+    body = {
+        "view_type": "timeseries",
+        "selection": {"time": 0.05, "freq": 0.0, "ap": 0, "ml": 0, "channel": None},
+        "time_range": [0.0, 0.5],
+        "max_points": 10_000,
+        "downsample": "none",
+    }
+    resp = client.post("/api/v1/tensors/lfp/slice", json=body)
+    assert resp.status_code == 200
+    notes = resp.json()["meta"]["display_transforms"]
+    assert any(str(t).startswith("native_offset") for t in notes)
+
+    # Explicit zscore wins over the implicit default.
+    ctx.set_display("lfp", mode="zscore")
+    notes = client.post("/api/v1/tensors/lfp/slice", json=body).json()["meta"]["display_transforms"]
+    assert any(str(t).startswith("zscore_offset") for t in notes)
+
+    # Unlabelled tensor (no units attr) keeps the legacy z-score default.
+    bare = da.copy()
+    bare.attrs = {}
+    ctx.add_tensor("bare", bare)
+    notes = client.post("/api/v1/tensors/bare/slice", json=body).json()["meta"]["display_transforms"]
+    assert any(str(t).startswith("zscore_offset") for t in notes)
+
+    # Outside pair mode the default is untouched even for uV tensors.
+    solo = TestClient(create_app(_channel_tensor(), tensor_name="lfp", pair_mode=False))
+    notes = solo.post("/api/v1/tensors/lfp/slice", json=body).json()["meta"]["display_transforms"]
+    assert any(str(t).startswith("zscore_offset") for t in notes)
+
+
+def test_event_step_returns_record_and_ui_available_views() -> None:
+    """Round 3 #5 read-backs: the stepped event's full row + the active
+    tensor's available view ids in /pair/ui."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    df = pd.DataFrame({
+        "event_id": ["a"], "t": [0.3], "dg_over_ca1": [0.8], "phase": [-60.0],
+    })
+    ctx.add_events("ripples", df)
+
+    r = ctx.next_event("ripples")
+    assert r["stepped"] is True
+    assert r["record"]["dg_over_ca1"] == pytest.approx(0.8)
+    assert r["record"]["phase"] == pytest.approx(-60.0)
+
+    ui = ctx.read_ui()
+    # (time, channel) tensor: timeseries yes, spatial_map no — the agent can
+    # see inapplicability instead of silently listing the view as active.
+    assert "timeseries" in ui["available_views"]
+    assert "spatial_map" not in ui["available_views"]

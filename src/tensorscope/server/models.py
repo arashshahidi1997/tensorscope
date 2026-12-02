@@ -980,6 +980,10 @@ class PairEventStepResultDTO(BaseModel):
     # Echo of the applied filter, for read-back/provenance.
     where: str | None = None
     state: str | None = None
+    # The stepped-to event's full row (all attribute columns, JSON-coerced) —
+    # lets the agent narrate "this ripple: DG/CA1 0.8, phase −60°" without a
+    # second query. None when stepped is False.
+    record: dict[str, Any] | None = None
     selection: SelectionDTO | None = None
     viewport: ViewportDTO | None = None
 
@@ -1050,3 +1054,8 @@ class PairUiDTO(BaseModel):
     # Agent-chosen grid preset + per-slot tensor routing (friction 4).
     grid_layout: str | None = None
     panel_tensors: dict[str, str] = Field(default_factory=dict)
+    # View ids the ACTIVE tensor supports (server-side ids; the frontend
+    # expands "psd_live" into its three sub-views). Lets an agent see that
+    # e.g. spatial_map is inapplicable to a (time, channel) tensor instead
+    # of silently listing it as active (D4R round-2 (c)).
+    available_views: list[str] | None = None

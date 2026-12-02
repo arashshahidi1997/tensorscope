@@ -498,7 +498,7 @@ export function TimeseriesSliceView({
   // through ref state, the shortcut just trusts the store + computes
   // the clamp inside `scrollChannels` based on what we know at call time.
 
-  const { times, series, totalChannels, firstChannel, inferredNAP, rowNames } = useMemo(() => {
+  const { times, series, totalChannels, firstChannel, inferredNAP, rowNames, deadChannels } = useMemo(() => {
     // When a band is active we replace the raw signal values with the
     // filtered series values aligned to the raw's per-channel mean offset.
     // The chart structure stays identical so no rebuild is needed when the
@@ -529,12 +529,27 @@ export function TimeseriesSliceView({
           return fid == null || !tsMaskedSet.has(fid);
         })
       : raw.series;
+    // Bad channels arrive as all-NaN rows (the loader contract marks them
+    // that way — e.g. a grid whose whole ML=0 column is dead). Skip them in
+    // the DEFAULT paging so the first page shows good channels instead of a
+    // blank panel (D4R round 3 #2); early-exit on the first finite sample so
+    // good rows cost O(1). Agent-picked rows (pairChannels) stay untouched —
+    // an explicit pick of a dead channel should show its empty lane.
+    let deadCount = 0;
+    const alive = visible.filter((s) => {
+      const vals = s.values;
+      for (let i = 0; i < vals.length; i++) {
+        if (Number.isFinite(vals[i])) return true;
+      }
+      deadCount += 1;
+      return false;
+    });
     // ADR-0011 Phase 1: when `channelWindow` is set the server already returned
     // ONLY the visible band; otherwise slice to N_VISIBLE in-view.
-    let total = channelWindow ? channelWindow.total : visible.length;
+    let total = channelWindow ? channelWindow.total : alive.length;
     const maxStart = Math.max(0, total - N_VISIBLE);
     let start = channelWindow ? channelWindow.start : Math.min(maxStart, Math.max(0, tsFirstChannel));
-    let cap = channelWindow ? visible : visible.slice(start, start + N_VISIBLE);
+    let cap = channelWindow ? alive : alive.slice(start, start + N_VISIBLE);
     // Pair mode (friction 3): the agent picked exact rows + their order via
     // PUT /pair/channels. Flat ids resolve through the same key parser the
     // mask uses, so `ch-N` and grid `ap-…-ml-…` keys both work.
@@ -598,6 +613,7 @@ export function TimeseriesSliceView({
         firstChannel: start,
         inferredNAP,
         rowNames,
+        deadChannels: deadCount,
       };
     }
     return {
@@ -607,6 +623,7 @@ export function TimeseriesSliceView({
       firstChannel: start,
       inferredNAP,
       rowNames,
+      deadChannels: deadCount,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total, tsMaskedSet, pairChannels, channelLabels]);
@@ -1452,6 +1469,9 @@ export function TimeseriesSliceView({
     fidelityNotices.push(`showing ${series.length} agent-selected of ${totalChannels} channels`);
   } else if (channelCapActive) {
     fidelityNotices.push(`showing ${series.length} of ${totalChannels} channels (row-major order)`);
+  }
+  if (deadChannels > 0) {
+    fidelityNotices.push(`${deadChannels} dead (all-NaN) channels hidden`);
   }
   if (displayTransforms.length > 0) {
     const nativeDisplay = displayTransforms.some((t) => String(t).startsWith("native_offset"));

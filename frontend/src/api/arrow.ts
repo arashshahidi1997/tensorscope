@@ -210,6 +210,13 @@ export function toNumber(value: unknown): number | null {
 function seriesKey(row: Record<string, unknown>): { key: string; label: string } {
   const channel = toNumber(row.channel);
   if (channel !== null) return { key: `ch-${channel}`, label: `Ch ${channel}` };
+  if (typeof row.channel === "string" && row.channel.length > 0) {
+    // String channel labels (probe rows like "npix +60 µm"): each label is
+    // its own series. Falling through to the "signal" bucket merged EVERY
+    // probe row into one trace (D4R round 3 #4 — event_average showed a
+    // single line for a multi-channel probe).
+    return { key: `chs-${row.channel}`, label: row.channel };
+  }
   const ap = toNumber(row.AP);
   const ml = toNumber(row.ML);
   if (ap !== null && ml !== null) return { key: `ap-${ap}-ml-${ml}`, label: `(${ap},${ml})` };
@@ -561,33 +568,43 @@ export function extractRaster(decoded: DecodedSlice): Raster {
   }
   const hasDepth = decoded.columns.includes("depth");
 
-  // Collect unique channels (with depth) and times.
-  const depthByChannel = new Map<number, number>();
+  // Collect unique channels (with depth) and times. The channel coord may be
+  // STRING labels (e.g. a probe's "npix +60 µm" rows, D4R round 3 #3) — key
+  // rows by the raw coord value and only coerce the OUTPUT ids to numbers,
+  // falling back to row order for non-numeric labels (grid mask ids never
+  // apply to string-labelled tensors, so a synthetic id is safe there).
+  const chKeyOf = (raw: unknown): string | null => {
+    if (raw === null || raw === undefined) return null;
+    return String(raw);
+  };
+  const depthByChannel = new Map<string, number>();
   const timeSet = new Set<number>();
   for (const row of decoded.rows) {
-    const ch = toNumber(row.channel);
+    const ch = chKeyOf(row.channel);
     const t = toNumber(row.time);
     if (ch === null || t === null) continue;
     timeSet.add(t);
     if (!depthByChannel.has(ch)) {
-      depthByChannel.set(ch, hasDepth ? toNumber(row.depth) ?? ch : ch);
+      depthByChannel.set(ch, hasDepth ? toNumber(row.depth) ?? depthByChannel.size : toNumber(row.channel) ?? depthByChannel.size);
     }
   }
   if (depthByChannel.size === 0 || timeSet.size === 0) return empty;
 
-  // Channel rows ordered by depth (then id); time columns ascending.
-  const channels = Array.from(depthByChannel.keys()).sort(
-    (a, b) => depthByChannel.get(a)! - depthByChannel.get(b)! || a - b,
+  // Channel rows ordered by depth (then insertion); time columns ascending.
+  const insertion = new Map(Array.from(depthByChannel.keys()).map((k, i) => [k, i]));
+  const channelKeys = Array.from(depthByChannel.keys()).sort(
+    (a, b) => depthByChannel.get(a)! - depthByChannel.get(b)! || insertion.get(a)! - insertion.get(b)!,
   );
+  const channels = channelKeys.map((k, i) => toNumber(k) ?? i);
   const times = Array.from(timeSet).sort((a, b) => a - b);
-  const chRow = new Map(channels.map((c, i) => [c, i]));
+  const chRow = new Map(channelKeys.map((c, i) => [c, i]));
   const tCol = new Map(times.map((t, i) => [t, i]));
 
-  const nChannels = channels.length;
+  const nChannels = channelKeys.length;
   const nTime = times.length;
   const values = new Float64Array(nChannels * nTime).fill(NaN);
   for (const row of decoded.rows) {
-    const ch = toNumber(row.channel);
+    const ch = chKeyOf(row.channel);
     const t = toNumber(row.time);
     const v = toNumber(row.value);
     if (ch === null || t === null || v === null) continue;
@@ -597,7 +614,7 @@ export function extractRaster(decoded: DecodedSlice): Raster {
     values[r * nTime + c] = v;
   }
 
-  const depths = hasDepth ? channels.map((c) => depthByChannel.get(c)!) : null;
+  const depths = hasDepth ? channelKeys.map((c) => depthByChannel.get(c)!) : null;
   return { channels, times, depths, values, nChannels, nTime };
 }
 
