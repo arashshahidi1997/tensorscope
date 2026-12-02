@@ -1,12 +1,35 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach } from "vitest";
-import { useMaskStore } from "./maskStore";
+import { useMaskStore, fullyMaskedRowsCols } from "./maskStore";
 
 const getStore = () => useMaskStore.getState();
 
 beforeEach(() => {
   window.localStorage.clear();
   useMaskStore.setState({ masks: {} });
+});
+
+describe("fullyMaskedRowsCols (ML-major, non-square)", () => {
+  // nAP=3, nML=4 → flat id = ml*3 + ap. A square grid would hide AP↔ML swaps.
+  it("detects a fully-masked AP row", () => {
+    const masked = new Set([1, 4, 7, 10]); // {ml*3+1 : ml=0..3} = AP row 1
+    const { rows, cols } = fullyMaskedRowsCols(masked, 3, 4);
+    expect([...rows]).toEqual([1]);
+    expect([...cols]).toEqual([]);
+  });
+
+  it("detects a fully-masked ML column", () => {
+    const masked = new Set([6, 7, 8]); // {2*3+ap : ap=0..2} = ML col 2
+    const { rows, cols } = fullyMaskedRowsCols(masked, 3, 4);
+    expect([...cols]).toEqual([2]);
+    expect([...rows]).toEqual([]);
+  });
+
+  it("flags neither for a partial mask", () => {
+    const { rows, cols } = fullyMaskedRowsCols(new Set([1, 4]), 3, 4);
+    expect(rows.size).toBe(0);
+    expect(cols.size).toBe(0);
+  });
 });
 
 describe("setMask", () => {

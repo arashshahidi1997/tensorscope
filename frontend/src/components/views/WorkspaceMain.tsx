@@ -31,6 +31,7 @@ import { resolveBand, useAppStore } from "../../store/appStore";
 import { useViewportStore } from "../../store/viewportStore";
 import { useLayoutStore } from "../../store/layoutStore";
 import { useTimeNavigation } from "./useTimeNavigation";
+import { useSignalPlayback } from "./useSignalPlayback";
 import { resolveTensorForSlot, useWorkspaceData } from "./useWorkspaceData";
 import { useSelectionStore } from "../../store/selectionStore";
 import { getAvailableViews, getOrthoPair, viewRegistry } from "../../registry/viewRegistry";
@@ -327,6 +328,17 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     selectedStreamName,
   } = useTimeNavigation(timeCoord);
 
+  // Spacebar plays the recording: the cursor advances in real time and the
+  // window pages forward to follow it. Bounds are the full time extent.
+  const playbackBounds = useMemo<[number, number] | null>(
+    () =>
+      typeof timeCoord?.min === "number" && typeof timeCoord?.max === "number"
+        ? [timeCoord.min, timeCoord.max]
+        : null,
+    [timeCoord?.min, timeCoord?.max],
+  );
+  useSignalPlayback(playbackBounds);
+
   // G8: PSD-lock-to-event derivation.
   //
   // When `psdLockToEvent` is on AND the user has an event selected, the PSD
@@ -417,6 +429,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     v2BandpassNpxData,
     v2SpatialData,
     v2ScatterValues,
+    spatialValueRange,
     electrodes,
     spatialGeometry,
     v2PsdLiveData,
@@ -622,6 +635,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     viewElements["spatial_map"] = v2SpatialData ? (
       <SpatialMapComponent
         v2Cells={v2SpatialData}
+        valueRange={spatialValueRange}
         selection={selectionDraft}
         tensorName={tensorForSlot("spatial_map")}
         onSelectCell={(ap, ml) => {
@@ -705,6 +719,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
           selection={selectionDraft}
           onSelectTime={(t) => onCommitSelection({ ...selectionDraft, time: t })}
           onSelectFreq={handleSelectFreq}
+          onSelectTimeFreq={(t, f) => onCommitSelection({ ...selectionDraft, time: t, freq: f })}
           onTimeWindowChange={setTimeWindow}
           timeWindow={timeWindow}
         />
@@ -724,6 +739,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         selection={selectionDraft}
         onSelectTime={(t) => onCommitSelection({ ...selectionDraft, time: t })}
         onSelectFreq={handleSelectFreq}
+        onSelectTimeFreq={(t, f) => onCommitSelection({ ...selectionDraft, time: t, freq: f })}
         onTimeWindowChange={setTimeWindow}
         timeWindow={timeWindow}
       />
@@ -1008,6 +1024,10 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         availableViews={availableViews}
         globalTensor={activeTensorName ?? ""}
         tensorNames={(stateQuery.data?.tensors ?? []).map((t) => t.name)}
+        selection={selectionDraft}
+        tensorDimsByName={Object.fromEntries(
+          (stateQuery.data?.tensors ?? []).map((t) => [t.name, t.dims]),
+        )}
       />
     </div>
   );

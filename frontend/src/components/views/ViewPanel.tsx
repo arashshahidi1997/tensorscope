@@ -6,6 +6,7 @@
  * The view component is rendered as children and is not modified.
  */
 import type { ReactNode } from "react";
+import { CoordReadout } from "./CoordReadout";
 
 type ViewPanelProps = {
   viewId: string;
@@ -35,6 +36,9 @@ type ViewPanelProps = {
    *  isFetching: distinguishes "loading initial data" from "loading new
    *  window, showing previous". */
   isStale?: boolean;
+  /** Formatted sliced-codimension coordinates for the "@ …" overlay, e.g.
+   *  "time=2.006 s · freq=12.5 Hz". Null when the view has no sliced dims. */
+  codimReadout?: string | null;
   children: ReactNode;
 };
 
@@ -51,6 +55,7 @@ export function ViewPanel({
   isFetching = false,
   isError = false,
   isStale = false,
+  codimReadout = null,
   children,
 }: ViewPanelProps) {
   return (
@@ -133,6 +138,7 @@ export function ViewPanel({
       </div>
       <div className="view-panel-body">
         {children}
+        <CoordReadout text={codimReadout} muted />
       </div>
     </div>
   );

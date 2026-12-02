@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import {
   coordNativeFs,
   makeDefaultSliceRequest,
@@ -13,10 +13,13 @@ import {
   useV2ChannelFrameQuery,
   useV2PSDAverageQuery,
   useV2PSDLiveQuery,
+  useV2SpatialMovieQuery,
   useV2SpatialQuery,
   useV2SpectrogramQuery,
   useV2TimeseriesQuery,
 } from "../../api/queries";
+import { usePlaybackStore } from "../../store/playbackStore";
+import type { SpatialCell } from "../../api/arrow";
 import type { CoordSummary, ElectrodeLayoutDTO, SelectionDTO, TensorSliceRequestDTO } from "../../api/types";
 import { buildViewQueryStatusMaps } from "./viewQueryStatus";
 import { makeInspectTimeseriesRequest, MAX_INSPECT_WIDTH_S } from "./inspectWindow";
@@ -198,9 +201,14 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // and vice-versa. See ScatterMapView / GET /tensors/{name}/electrodes.
   const electrodesQuery = useElectrodesQuery(tensorFor("spatial_map"));
   const spatialGeometry = electrodesQuery.data?.geometry ?? null;
-  const spatialReq = flags.hasSpatial
-    ? makeDefaultSliceRequest("spatial_map", selectionDraft, safeWindow)
-    : null;
+  // During playback the spatial map is driven frame-by-frame from a preloaded
+  // movie cube (below), so suppress the per-cursor on-demand fetch — otherwise
+  // a 30 Hz cursor would churn one request per tick and never settle.
+  const playing = usePlaybackStore((s) => s.playing);
+  const spatialReq =
+    flags.hasSpatial && !playing
+      ? makeDefaultSliceRequest("spatial_map", selectionDraft, safeWindow)
+      : null;
   const spatialV2Query = useV2SpatialQuery(
     tensorFor("spatial_map"),
     spatialGeometry === "planar" ? null : spatialReq,
@@ -208,6 +216,16 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const spatialScatterQuery = useV2ChannelFrameQuery(
     tensorFor("spatial_map"),
     spatialGeometry === "planar" ? spatialReq : null,
+  );
+  // Playback cube: one fetch of N spatial frames over the visible window;
+  // indexed by the live cursor below so the map evolves with the playhead at
+  // zero per-frame network cost. Only fetched while playing.
+  const spatialMovieQuery = useV2SpatialMovieQuery(
+    tensorFor("spatial_map"),
+    safeWindow,
+    selectionDraft,
+    spatialGeometry === "planar",
+    playing && flags.hasSpatial,
   );
   // depth_map: linear-probe analogue of spatial_map (Neuropixels DV). Same
   // ±0.25 s instantaneous slice shape; server collapses time → (channel,)
@@ -373,8 +391,43 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const v2NavigatorData = useStickyData(navigatorV2Query.data);
   const v2BandpassData = useStickyData(timeseriesBandpassQuery.data, Boolean(activeBand));
   const v2BandpassNpxData = useStickyData(timeseriesBandpassNpxQuery.data, Boolean(activeBand));
-  const v2SpatialData = useStickyData(spatialV2Query.data);
-  const v2ScatterValues = useStickyData(spatialScatterQuery.data);
+  const v2SpatialDataSticky = useStickyData(spatialV2Query.data);
+  const v2ScatterValuesSticky = useStickyData(spatialScatterQuery.data);
+
+  // Pick the movie frame nearest the live cursor (≤240 frames → linear scan is
+  // negligible). Feeds the spatial map during playback; falls back to the last
+  // on-demand frame while the cube loads or when paused.
+  const movie = spatialMovieQuery.data;
+  const playbackFrame = useMemo(() => {
+    if (!playing || !movie || movie.frames.length === 0) return null;
+    const t = selectionDraft.time;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < movie.frames.length; i++) {
+      const d = Math.abs(movie.frames[i].time - t);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return movie.frames[best];
+  }, [playing, movie, selectionDraft.time]);
+
+  const playbackCells: SpatialCell[] | null =
+    playbackFrame && movie?.kind === "grid"
+      ? (playbackFrame as { cells: SpatialCell[] }).cells
+      : null;
+  const playbackValues: number[] | null =
+    playbackFrame && movie?.kind === "planar"
+      ? (playbackFrame as { values: number[] }).values
+      : null;
+
+  const v2SpatialData = playbackCells ?? v2SpatialDataSticky;
+  const v2ScatterValues = playbackValues ?? v2ScatterValuesSticky;
+  // Lock the color scale to the cube's global range during playback so frames
+  // don't flicker from per-frame autoscaling.
+  const spatialValueRange: [number, number] | null =
+    playing && movie ? [movie.min, movie.max] : null;
   const v2PsdLiveData = useStickyData(psdLiveV2Query.data);
   const v2PsdAverageData = useStickyData(psdAverageV2Query.data);
   const v2TimeseriesNpxData = useStickyData(timeseriesNpxV2Query.data);
@@ -413,6 +466,8 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     v2SpatialData,
     /** Planar-probe scatter: per-channel values (channel order) + geometry. */
     v2ScatterValues,
+    /** Locked [min,max] for the spatial map during playback (color-lock), else null. */
+    spatialValueRange,
     electrodes: (electrodesQuery.data ?? null) as ElectrodeLayoutDTO | null,
     spatialGeometry,
     v2PsdLiveData,

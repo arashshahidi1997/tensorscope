@@ -19,6 +19,13 @@ export type SliceViewProps = {
    */
   onSelectFreq?: (freq: number) => void;
   /**
+   * Commit a time AND freq coordinate from a single click atomically (the
+   * spectrogram). Splitting the click into onSelectTime (server round-trip) +
+   * onSelectFreq (store-local) lets the time commit's echo revert the freq, so
+   * the freq cursor "doesn't stick" — committing both in one DTO fixes that.
+   */
+  onSelectTimeFreq?: (time: number, freq: number) => void;
+  /**
    * Called when the view's visible time range changes (pan, zoom, drag).
    * Store-local update — no server round-trip.
    * Views that publish window changes participate in the overview↔detail

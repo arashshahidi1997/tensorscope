@@ -131,6 +131,11 @@ type AppStore = {
    * (not per-panel) so `useWorkspaceData` can gate the raster slice fetch on it.
    */
   timeseriesDisplayMode: "traces" | "raster";
+  /** Channel-masking mode (ADR-0012 / NeuroScope2-style). When ON, clicking a
+   *  spatial cell or a timeseries channel toggles its mask (instead of focusing /
+   *  setting the cursor), row/col blobs appear on the spatial map, and masked
+   *  channels are hidden from the timeseries. */
+  maskingMode: boolean;
   workspaceObjects: WorkspaceObject[];
   setWorkspaceObjects: (objs: WorkspaceObject[]) => void;
   setObjectVisible: (id: string, visible: boolean) => void;
@@ -148,6 +153,7 @@ type AppStore = {
   setLayoutDraft: (value: LayoutDTO) => void;
   setTheme: (value: ThemeId) => void;
   toggleBrainstateOverlay: () => void;
+  toggleMaskingMode: () => void;
   /** Flip a context-track lane's visibility (defaults to visible). */
   toggleTrackVisible: (name: string) => void;
   setPsdFmax: (value: number) => void;
@@ -222,6 +228,7 @@ export const useAppStore = create<AppStore>((set) => ({
   trackVisibility: {},
   timeseriesDisplayMode: "traces",
   setTimeseriesDisplayMode: (mode) => set({ timeseriesDisplayMode: mode }),
+  maskingMode: false,
   setSelectedTensor: (value) =>
     set((s) =>
       // In multi-probe mode the per-slot tensor map + fixed layout are the
@@ -272,6 +279,7 @@ export const useAppStore = create<AppStore>((set) => ({
     set({ theme: value });
   },
   toggleBrainstateOverlay: () => set((s) => ({ brainstateOverlay: !s.brainstateOverlay })),
+  toggleMaskingMode: () => set((s) => ({ maskingMode: !s.maskingMode })),
   toggleTrackVisible: (name) =>
     set((s) => ({
       // Missing key = visible, so the first toggle hides it.

@@ -41,6 +41,8 @@ function App() {
     setSelectedTensor,
     setLayoutDraft,
     setTheme,
+    maskingMode,
+    toggleMaskingMode,
   } = useAppStore();
 
   // Navigation state
@@ -306,14 +308,25 @@ function App() {
       sessionId={stateQuery.data.session_id}
       layout={layoutDraft}
       toolbar={(
-        <button
-          aria-label="Open settings"
-          className="icon-button"
-          onClick={() => setSettingsOpen(true)}
-          type="button"
-        >
-          <span aria-hidden="true">⚙</span>
-        </button>
+        <>
+          <button
+            className={`topbar-chip${maskingMode ? " active" : ""}`}
+            onClick={toggleMaskingMode}
+            aria-pressed={maskingMode}
+            title="Channel mask mode: click cells / channels to mask; row+col blobs on the spatial map; masked channels hidden from the timeseries"
+            type="button"
+          >
+            <span aria-hidden="true">⊘</span> Mask
+          </button>
+          <button
+            aria-label="Open settings"
+            className="icon-button"
+            onClick={() => setSettingsOpen(true)}
+            type="button"
+          >
+            <span aria-hidden="true">⚙</span>
+          </button>
+        </>
       )}
       nav={
         <>

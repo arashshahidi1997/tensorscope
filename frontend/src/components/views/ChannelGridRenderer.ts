@@ -59,6 +59,22 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
   /** Map from electrode id → its cell rect for hit-testing. */
   private cellMap = new Map<number, { apIdx: number; mlIdx: number }>();
 
+  /** Cell geometry for overlay positioning (the row/col mask blobs). Values are
+   *  in the renderer's internal canvas-pixel space; callers convert to
+   *  DPR-independent fractions: x = (offsetX + ml*cellW + cellW/2) / width,
+   *  y = (offsetY + ap*cellH + cellH/2) / height. */
+  getCellMetrics(): {
+    cellW: number; cellH: number; offsetX: number; offsetY: number;
+    nAP: number; nML: number; width: number; height: number;
+  } {
+    return {
+      cellW: this.cellW, cellH: this.cellH,
+      offsetX: this.offsetX, offsetY: this.offsetY,
+      nAP: this.nAP, nML: this.nML,
+      width: this.width, height: this.height,
+    };
+  }
+
   init(canvas: HTMLCanvasElement, width: number, height: number): void {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
@@ -81,6 +97,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
       colormap = "sequential",
       smoothing = false,
       showCellBorders = false,
+      maskMode = true,
       squareCells = false,
       regionByFlatId,
       regionPalette,
@@ -143,13 +160,18 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
         const cell = cellByPos.get(flatId);
         const px = (ap * nML + ml) * 4;  // ImageData buffer index (row=ap, col=ml) — display, NOT the channel id
         if (isMasked) {
-          // Solid neutral fill so a smoothing blit doesn't leak data colour
-          // into the masked footprint; the hatched overlay paints on top.
-          img.data[px + 0] = 42;  // matches #2a2f36 below
-          img.data[px + 1] = 47;
-          img.data[px + 2] = 54;
-          img.data[px + 3] = 255;
           this.cellMap.set(flatId, { apIdx: ap, mlIdx: ml });
+          if (maskMode) {
+            // Solid neutral fill so a smoothing blit doesn't leak data colour
+            // into the masked footprint; the hatched overlay paints on top.
+            img.data[px + 0] = 42;  // matches #2a2f36 below
+            img.data[px + 1] = 47;
+            img.data[px + 2] = 54;
+            img.data[px + 3] = 255;
+          } else {
+            // Hidden entirely outside mask mode (server already NaNs it).
+            img.data[px + 3] = 0;
+          }
         } else if (cell !== undefined) {
           const [r, g, b] = lookupColor(cell.value, minValue, maxValue, colorScale, lut);
           img.data[px + 0] = r;
@@ -248,7 +270,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
           }
         }
 
-        if (isMasked) {
+        if (isMasked && maskMode) {
           ctx.strokeStyle = "#5a6068";
           ctx.lineWidth = 0.5;
           const step = 4;

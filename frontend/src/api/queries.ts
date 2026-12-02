@@ -21,7 +21,13 @@ import { api } from "./client";
 import type { BrainstateIntervalDTO, BrainstateMetaDTO, CoordSummary, ElectrodeLayoutDTO, EventAverageParamsDTO, EventRecordDTO, MaskStateDTO, ProbeLayoutDTO, ProcessingParamsDTO, ScalarSeriesDTO, SelectionDTO, TensorSliceRequestDTO, TrackMetaDTO } from "./types";
 import type { WorkspaceDAGDTO } from "../types/dag";
 import type { ColumnarTimeseries, PSDAvgData, SpatialCell, Spectrogram } from "./arrow";
-import { decodeLabeledTensor, type LabeledTensor, type PSDLiveDecoded } from "./v2-arrow";
+import {
+  decodeLabeledTensor,
+  extractChannelFramesV2,
+  extractSpatialFramesV2,
+  type LabeledTensor,
+  type PSDLiveDecoded,
+} from "./v2-arrow";
 import { getArrowWorkerPool } from "./workerPool";
 
 export function useStateQuery() {
@@ -331,6 +337,57 @@ export function useV2ChannelFrameQuery(
       return Array.from(decoded.data as ArrayLike<number>);
     },
     enabled: Boolean(name && request),
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
+}
+
+/** Decoded spatial-playback cube — grid (AP×ML cells) or planar (channel values). */
+export type SpatialMovieData =
+  | {
+      kind: "grid";
+      frames: { time: number; cells: SpatialCell[] }[];
+      nAP: number;
+      nML: number;
+      min: number;
+      max: number;
+    }
+  | {
+      kind: "planar";
+      frames: { time: number; values: number[] }[];
+      nCh: number;
+      min: number;
+      max: number;
+    };
+
+/**
+ * Spatial-playback cube: N evenly-spaced spatial frames over the visible window
+ * in ONE round-trip (`propagation_movie`), so playback indexes frames per
+ * cursor tick with zero per-frame network — the propagation-movie model
+ * (NeuroScope2 buffer-reuse / Open Ephys sweep). Keyed on (tensor, window) only
+ * — NOT the cursor — so a moving playhead never re-keys it; it refetches only
+ * when the window pages. `selection.time` is pinned to the window start (the
+ * movie view ignores it). Decodes to grid cells or planar channel values per
+ * geometry.
+ */
+export function useV2SpatialMovieQuery(
+  name: string | null,
+  window: [number, number] | null,
+  selection: SelectionDTO,
+  planar: boolean,
+  enabled: boolean,
+) {
+  return useQuery<SpatialMovieData>({
+    queryKey: ["spatial-movie", name, window?.[0] ?? null, window?.[1] ?? null, planar],
+    queryFn: async ({ signal }) => {
+      const req = makePropagationMovieRequest({ ...selection, time: window![0] }, window!);
+      const buf = await api.getTensorSliceV2(name!, req, signal);
+      const decoded = decodeLabeledTensor(buf);
+      return planar
+        ? { kind: "planar", ...extractChannelFramesV2(decoded) }
+        : { kind: "grid", ...extractSpatialFramesV2(decoded) };
+    },
+    enabled: Boolean(enabled && name && window),
     placeholderData: keepPreviousData,
     retry: false,
   });

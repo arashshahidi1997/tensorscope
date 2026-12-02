@@ -8,7 +8,6 @@ import { XTicks, YTicks } from "./AxisTicks";
 import { CrosshairOverlay } from "./CrosshairOverlay";
 import { TimeScaleBar } from "./ChartToolbar";
 import { ColorScaleOverlay } from "./ColorBar";
-import { CoordReadout, fmtTime, fmtFreq, joinCoords } from "./CoordReadout";
 import { getColormapLUT } from "./colormaps";
 
 // ── Colormap ─────────────────────────────────────────────────────────────────
@@ -35,9 +34,16 @@ export function SpectrogramView({
   selection,
   onSelectTime,
   onSelectFreq,
+  onSelectTimeFreq,
   onTimeWindowChange,
   timeWindow,
 }: Omit<SliceViewProps, "slice"> & {
+  /**
+   * Commit time AND freq from a single click atomically. Preferred over the
+   * separate onSelectTime/onSelectFreq so the time round-trip's echo can't
+   * revert the freq cursor (the "freq hair doesn't stick" bug).
+   */
+  onSelectTimeFreq?: (time: number, freq: number) => void;
   /**
    * v1-only precomputed `spectrogram` view passes `slice`; v2 `spectrogram_live`
    * passes `v2Data`. The view keeps both paths.
@@ -67,9 +73,11 @@ export function SpectrogramView({
   // Stable callback refs
   const onSelectTimeRef = useRef(onSelectTime);
   const onSelectFreqRef = useRef(onSelectFreq);
+  const onSelectTimeFreqRef = useRef(onSelectTimeFreq);
   const onTimeWindowChangeRef = useRef(onTimeWindowChange);
   useEffect(() => { onSelectTimeRef.current = onSelectTime; });
   useEffect(() => { onSelectFreqRef.current = onSelectFreq; });
+  useEffect(() => { onSelectTimeFreqRef.current = onSelectTimeFreq; });
   useEffect(() => { onTimeWindowChangeRef.current = onTimeWindowChange; });
 
   // Decode data
@@ -93,6 +101,8 @@ export function SpectrogramView({
     yRange: [dataFMin, dataFMax],
     onSelectX: (t) => onSelectTimeRef.current?.(t),
     onSelectY: (f) => onSelectFreqRef.current?.(f),
+    // Atomic time+freq commit so the freq cursor sticks on the first click.
+    onSelectXY: (t, f) => onSelectTimeFreqRef.current?.(t, f),
     // Log-freq toggle → click/hover must map on the same scale as the canvas.
     yLog: freqLogScale,
     onXRangeChange: (range) => onTimeWindowChangeRef.current?.(range),
@@ -290,7 +300,11 @@ export function SpectrogramView({
                       (Math.log10(fHi) - Math.log10(fLo))) * 100
                   : ((fHi - selection.freq) / (fHi - fLo)) * 100}%`,
                 height: "1px",
-                background: "rgba(115,210,222,0.7)",
+                // Magenta — viridis never contains it, so the freq cursor stays
+                // legible across the whole purple→blue→green→yellow ramp (the
+                // old cyan blended into viridis's blue/teal range).
+                background: "rgba(255,45,214,0.95)",
+                boxShadow: "0 0 0 0.5px rgba(0,0,0,0.45)",
                 pointerEvents: "none",
               }}
             />
@@ -300,8 +314,6 @@ export function SpectrogramView({
           {/* Compact value legend — overlaid (no layout width) so the time axis
               stays aligned with the timeseries. */}
           <ColorScaleOverlay colormap="viridis" min={colorRange.cMin} max={colorRange.cMax} label="power" />
-          {/* Selected coordinate readout (time · freq). */}
-          <CoordReadout text={joinCoords([fmtTime(selection.time), fmtFreq(selection.freq)])} />
           {/* Effective spectral-params caption — top-left corner annotation
               (least-interesting band) so the gesture toolbar stays narrow. */}
           {specCaption && (

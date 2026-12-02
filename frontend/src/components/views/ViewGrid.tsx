@@ -12,6 +12,8 @@ import { VIEW_DESCRIPTORS } from "../../registry/viewRegistry";
 import { GRID_LAYOUTS, DEFAULT_SLOT_LAYOUT, isRowActive, getOverflowViews, slotBasisPct, slotKey } from "./viewGridLayout";
 import { resolveTensorForSlot } from "./useWorkspaceData";
 import { ViewPanel } from "./ViewPanel";
+import { codimReadout } from "./CoordReadout";
+import type { SelectionDTO } from "../../api/types";
 
 type ViewGridProps = {
   viewElements: Record<string, ReactNode>;
@@ -28,6 +30,10 @@ type ViewGridProps = {
   globalTensor: string;
   /** All available tensor names for the per-panel dropdown. */
   tensorNames: string[];
+  /** Current selection — drives the "@ …" sliced-codimension readout. */
+  selection?: SelectionDTO;
+  /** Tensor name → its dimension names, for computing sliced codimensions. */
+  tensorDimsByName?: Record<string, string[]>;
 };
 
 function getViewLabel(viewId: string): string {
@@ -44,6 +50,8 @@ export function ViewGrid({
   availableViews,
   globalTensor,
   tensorNames,
+  selection,
+  tensorDimsByName,
 }: ViewGridProps) {
   const { maximizedView, toggleMaximizeView } = useLayoutStore();
   const { toggleView, panelTensorOverrides, setPanelTensor, clearPanelTensor, gridLayout, laneWeights } = useAppStore();
@@ -66,6 +74,13 @@ export function ViewGrid({
   const resolveTensor = useCallback(
     (viewId: string): string => resolveTensorForSlot(panelTensorOverrides, globalTensor, viewId) ?? globalTensor,
     [panelTensorOverrides, globalTensor],
+  );
+
+  /** Sliced-codimension "@ …" text for a panel, from its view type + tensor. */
+  const readoutFor = useCallback(
+    (viewType: string, tensorName: string): string | null =>
+      codimReadout(viewType, tensorDimsByName?.[tensorName], selection),
+    [tensorDimsByName, selection],
   );
 
   return (
@@ -144,6 +159,7 @@ export function ViewGrid({
                         isFetching={fetchingByView?.[key] ?? false}
                         isError={erroredByView?.[key] ?? false}
                         isStale={staleByView?.[key] ?? false}
+                        codimReadout={readoutFor(slot.viewId, resolvedTensor)}
                       >
                         {el}
                       </ViewPanel>
@@ -184,6 +200,7 @@ export function ViewGrid({
                   isFetching={fetchingByView?.[viewId] ?? false}
                   isError={erroredByView?.[viewId] ?? false}
                   isStale={staleByView?.[viewId] ?? false}
+                  codimReadout={readoutFor(viewId, resolvedTensor)}
                 >
                   {el}
                 </ViewPanel>

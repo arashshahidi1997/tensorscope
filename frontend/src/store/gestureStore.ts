@@ -38,7 +38,11 @@ export function hasInspector(inspectors: Inspector[], i: Inspector): boolean {
 export const useGestureStore = create<GestureStore>()(
   persist(
     (set) => ({
-      drag: "box_zoom",
+      // Plain drag pans by default; the *other* drag tool is always
+      // available on Shift+drag (see useChartTools / attachGestures). So
+      // pan + box-zoom are never mutually exclusive — picking a primary
+      // here only chooses which one is on the bare drag vs Shift+drag.
+      drag: "pan",
       scroll: "wheel_zoom",
       inspectors: ["crosshair"],
       setDrag: (t) => set({ drag: t }),
@@ -60,7 +64,19 @@ export const useGestureStore = create<GestureStore>()(
     }),
     {
       name: "tensorscope:gestures",
-      version: 1,
+      // v2: the default drag tool changed box_zoom → pan (pan-primary; box-zoom
+      // is still on Shift+drag). A persisted v1 `box_zoom` would otherwise
+      // rehydrate and shadow the new default. A bare version bump keeps the old
+      // state (zustand only resets when a migrate is provided), so migrate the
+      // stale box_zoom → pan. Deliberate pan/box_select picks are preserved.
+      version: 2,
+      migrate: (persisted, version) => {
+        const s = (persisted ?? {}) as Partial<GestureStore>;
+        if (version < 2 && s.drag === "box_zoom") {
+          return { ...s, drag: "pan" } as GestureStore;
+        }
+        return s as GestureStore;
+      },
     },
   ),
 );
