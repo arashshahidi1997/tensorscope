@@ -179,6 +179,8 @@ class ServerState:
     # to event_average and as the default for event_step (explicit per-call
     # args win). Set via PUT /pair/event_filter; None = off.
     event_filter: dict[str, str | None] | None = None
+    # Timeseries x-tick mode (round-5 follow-up): "absolute" | "event".
+    time_axis: str = "absolute"
     # Agent-chosen grid preset + per-slot tensor routing (friction 4:
     # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
     grid_layout: str | None = None
@@ -283,6 +285,7 @@ class ServerState:
             band=self.band,
             row_weights=dict(self.row_weights),
             event_filter=dict(self.event_filter) if self.event_filter else None,
+            time_axis=self.time_axis,
         )
 
     def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
@@ -400,6 +403,12 @@ class ServerState:
             self.time_offsets[tensor] = off
         self.publish("time_offset_changed", {"tensor": tensor, "offset_s": off})
         return off
+
+    def set_time_axis(self, mode: str) -> str:
+        """Switch timeseries x ticks between absolute and event-relative."""
+        self.time_axis = str(mode)
+        self.publish("time_axis_changed", {"mode": self.time_axis})
+        return self.time_axis
 
     def set_sidebar_tab(self, tab: str) -> str:
         """Point the user's sidebar at a tab (friction 2: event table)."""

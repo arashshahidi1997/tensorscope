@@ -1074,6 +1074,17 @@ class PairEventFilterDTO(BaseModel):
     state: str | None = None
 
 
+class PairTimeAxisDTO(BaseModel):
+    """PUT /pair/time_axis — how timeseries x ticks read.
+
+    ``"event"``: ticks show t − cursor ("0 = event" after an event_step, on
+    EVERY lane — including offset day lanes, whose aligned event sits at the
+    same shared-axis cursor). ``"absolute"``: raw recording seconds.
+    """
+
+    mode: Literal["absolute", "event"] = "absolute"
+
+
 class PairSidebarDTO(BaseModel):
     """PUT /pair/sidebar — point the user's sidebar at a tab (e.g. the event
     table) so the agent can bring a non-grid panel on screen."""
@@ -1116,3 +1127,5 @@ class PairUiDTO(BaseModel):
     row_weights: dict[str, float] = Field(default_factory=dict)
     # Persistent event filter for stepping + averaging, or None.
     event_filter: dict[str, str | None] | None = None
+    # Timeseries x-tick mode: "absolute" | "event" (t − cursor, 0 = event).
+    time_axis: str = "absolute"

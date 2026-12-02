@@ -272,6 +272,35 @@ describe("handlePairingMessage — round-2 events", () => {
     expect(useLayoutStore.getState().sidebarCollapsed).toBe(false);
   });
 
+  it("time_axis_changed flips the tick mode (and boot applies it)", () => {
+    useAppStore.setState({ timeAxisMode: "absolute" });
+    handlePairingMessage(
+      JSON.stringify({ type: "time_axis_changed", payload: { mode: "event" } }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().timeAxisMode).toBe("event");
+    // Unknown modes are ignored.
+    handlePairingMessage(
+      JSON.stringify({ type: "time_axis_changed", payload: { mode: "bogus" } }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().timeAxisMode).toBe("event");
+    // Boot snapshot restores it after a reload.
+    useAppStore.setState({ timeAxisMode: "absolute" });
+    const bootUi: PairUiDTO = {
+      rev: 1,
+      selection: { time: 0, freq: 0, ap: 0, ml: 0, channel: null },
+      viewport: { time_range: null },
+      active_tensor: null,
+      visible_channels: null,
+      active_views: null,
+      display: {},
+      time_axis: "event",
+    };
+    applyPairUiDiff(bootUi, null, freshClient());
+    expect(useAppStore.getState().timeAxisMode).toBe("event");
+  });
+
   it("layout_changed applies the preset then the routing", () => {
     useAppStore.setState({ gridLayout: "default", panelTensorOverrides: {} });
     handlePairingMessage(

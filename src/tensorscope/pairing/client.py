@@ -183,6 +183,14 @@ class PairContext:
         resp.raise_for_status()
         return resp.json()
 
+    def set_time_axis(self, mode: str = "event") -> dict[str, Any]:
+        """Timeseries x ticks: "event" shows t − cursor on every lane (0 =
+        the stepped event, day lanes included); "absolute" restores raw
+        recording seconds."""
+        resp = self._client.put("/api/v1/pair/time_axis", json={"mode": mode})
+        resp.raise_for_status()
+        return resp.json()
+
     def set_sidebar(self, tab: str) -> dict[str, Any]:
         """Point the user's sidebar at a tab: "explore", "graph", "tensors",
         "events" (the event table) or "pipeline"."""

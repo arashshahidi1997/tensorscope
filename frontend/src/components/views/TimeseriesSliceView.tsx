@@ -406,6 +406,22 @@ export function TimeseriesSliceView({
   // x-axis / cursor / event overlay (and lines up with the spectrogram). The
   // heatmap is blitted in a uPlot draw hook from a cached offscreen image.
   const displayMode = useAppStore((s) => s.timeseriesDisplayMode);
+  // Event-relative x ticks (pair round-5 follow-up): "event" renders every
+  // tick as t − cursor, so after an event_step BOTH lanes read "0 = event" —
+  // including an offset day lane, whose aligned event sits at the same
+  // shared-axis cursor (absolute day-2 times on a day-4 lane were
+  // meaningless for narration). Ref-fed so the axis closure needs no rebuild.
+  const timeAxisMode = useAppStore((s) => s.timeAxisMode);
+  const timeAxisModeRef = useRef(timeAxisMode);
+  useEffect(() => {
+    timeAxisModeRef.current = timeAxisMode;
+    const chart = chartRef.current;
+    if (chart) {
+      (chart.axes[0] as { label?: string }).label =
+        timeAxisMode === "event" ? "Time from event (s)" : "Time (s)";
+      chart.redraw();
+    }
+  }, [timeAxisMode]);
   const setDisplayMode = useAppStore((s) => s.setTimeseriesDisplayMode);
   const isRaster = displayMode === "raster" && !!rasterData && rasterData.nChannels > 0;
   const isRasterRef = useRef(isRaster);
@@ -947,7 +963,11 @@ export function TimeseriesSliceView({
                 stroke: "#8b949e",
                 ticks: { stroke: "#30363d" },
                 grid: { stroke: "#21262d" },
-                values: (_u: uPlot, vals: number[]) => vals.map((v) => formatRelativeTime(v)),
+                values: (_u: uPlot, vals: number[]) => {
+                  const anchor =
+                    timeAxisModeRef.current === "event" ? selectionTimeRef.current ?? 0 : 0;
+                  return vals.map((v) => formatRelativeTime(v - anchor));
+                },
               },
               isRaster
                 ? {

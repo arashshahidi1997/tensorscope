@@ -1240,3 +1240,15 @@ def test_persistent_event_filter_and_average_range_check() -> None:
     resp = client.post("/api/v1/tensors/signal/slice", json=body)
     assert resp.status_code == 400
     assert "outside this tensor's time range" in resp.json()["message"]
+
+
+def test_time_axis_control() -> None:
+    """Round-5 follow-up: event-relative x ticks via the pair API."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    ui = ctx.set_time_axis("event")
+    assert ui["time_axis"] == "event"
+    assert ctx.read_ui()["time_axis"] == "event"
+    ui = ctx.set_time_axis("absolute")
+    assert ui["time_axis"] == "absolute"
+    assert client.put("/api/v1/pair/time_axis", json={"mode": "bogus"}).status_code == 422

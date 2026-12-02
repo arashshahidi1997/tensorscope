@@ -113,6 +113,8 @@ type AppStore = {
   pairChannels: number[] | null;
   /** Agent-set per-row height weights (row id → flex-grow), pair layout. */
   laneWeights: Record<string, number>;
+  /** Timeseries x-tick mode: "event" = t − cursor (0 = stepped event). */
+  timeAxisMode: "absolute" | "event";
   /**
    * "Focus on one channel" mode for the timeseries + spectrogram_live
    * views. When non-null, both views slice with ap_range/ml_range
@@ -313,6 +315,7 @@ export const useAppStore = create<AppStore>((set) => ({
   setTsFirstChannel: (idx) => set({ tsFirstChannel: Math.max(0, Math.floor(idx)) }),
   pairChannels: null,
   laneWeights: {},
+  timeAxisMode: "absolute",
   setPairChannels: (channels) =>
     set({
       pairChannels:

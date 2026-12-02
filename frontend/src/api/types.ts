@@ -77,6 +77,8 @@ export type PairUiDTO = {
   row_weights?: Record<string, number>;
   /** Persistent event filter for stepping + averaging, or null. */
   event_filter?: Record<string, string | null> | null;
+  /** Timeseries x-tick mode: "absolute" | "event". */
+  time_axis?: string;
 };
 
 export type EventStyleDTO = {

@@ -50,6 +50,7 @@ type StreamMessage =
     }
   | { type: "band_changed"; payload: { band: [number, number] | null } }
   | { type: "event_filter_changed"; payload: { filter: Record<string, string | null> | null } }
+  | { type: "time_axis_changed"; payload: { mode: string } }
   | { type: "time_offset_changed"; payload: { tensor: string; offset_s: number } };
 
 export interface PairingStreamOptions {
@@ -249,6 +250,13 @@ function applyServerLayout(
   }
 }
 
+/** Apply the agent's x-tick mode (validated; unknown values ignored). */
+function applyServerTimeAxis(mode: string | undefined): void {
+  if (mode === "absolute" || mode === "event") {
+    useAppStore.setState({ timeAxisMode: mode });
+  }
+}
+
 /** Apply the agent's band overlay: [lo, hi] → custom band on; null → off. */
 function applyServerBand(band: [number, number] | null | undefined): void {
   const app = useAppStore.getState();
@@ -302,6 +310,9 @@ export function applyPairUiDiff(
   // per-slot routing, so the later fields must land on top of it.
   if (changed("grid_layout") || changed("panel_tensors") || changed("row_weights")) {
     applyServerLayout(ui.grid_layout, ui.panel_tensors, ui.row_weights);
+  }
+  if (changed("time_axis") && ui.time_axis) {
+    applyServerTimeAxis(ui.time_axis);
   }
   if (changed("band") && (prev !== null || ui.band)) {
     // Boot too (prev === null): a page reload after set_band must restore the
@@ -410,6 +421,9 @@ export function handlePairingMessage(raw: string, queryClient: QueryClient): voi
     case "event_filter_changed":
       // Applied server-side inside the event_average slice; refetch.
       invalidateSlices(queryClient);
+      break;
+    case "time_axis_changed":
+      applyServerTimeAxis(msg.payload?.mode);
       break;
     case "time_offset_changed":
       // The offset is applied server-side inside the slice; refetch.

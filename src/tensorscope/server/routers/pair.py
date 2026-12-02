@@ -28,6 +28,7 @@ from tensorscope.server.models import (
     PairEventStreamsDTO,
     PairLayoutDTO,
     PairSidebarDTO,
+    PairTimeAxisDTO,
     PairTimeOffsetDTO,
     PairUiDTO,
     PairViewsDTO,
@@ -72,6 +73,14 @@ def put_layout(body: PairLayoutDTO, session: SessionState = SessionStateDep) -> 
     """Set the grid preset and/or per-slot tensor routing (multi-probe lanes)."""
     _, state = session
     state.set_pair_layout(body.grid_layout, body.panel_tensors, body.row_weights)
+    return state.pair_ui_dto()
+
+
+@router.put("/time_axis", response_model=PairUiDTO)
+def put_time_axis(body: PairTimeAxisDTO, session: SessionState = SessionStateDep) -> PairUiDTO:
+    """Timeseries x ticks: absolute seconds, or t − cursor ("0 = event")."""
+    _, state = session
+    state.set_time_axis(body.mode)
     return state.pair_ui_dto()
 
 
