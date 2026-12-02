@@ -1049,3 +1049,25 @@ def test_event_step_returns_record_and_ui_available_views() -> None:
     # see inapplicability instead of silently listing the view as active.
     assert "timeseries" in ui["available_views"]
     assert "spatial_map" not in ui["available_views"]
+
+
+def test_add_track_accepts_list_state_names() -> None:
+    """D4R round-3 retest #2: a LIST state_names attr must not stringify
+    into "['other'" garbage labels."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    codes = xr.DataArray(
+        np.array([0, 1, 1, 2, 0], dtype=np.int64),
+        dims=("time",),
+        coords={"time": np.arange(5, dtype=float)},
+        attrs={"state_names": ["other", "NREM", "REM"], "track_kind": "categorical"},
+        name="brainstate",
+    )
+    meta = ctx.add_track("brainstate", codes)
+    assert meta["state_names"] == ["other", "NREM", "REM"]
+    # And state-filtered stepping resolves the label.
+    df = pd.DataFrame({"event_id": ["a"], "t": [1.5]})
+    ctx.add_events("ripples", df)
+    client.put("/api/v1/selection", json={"time": 0.0, "freq": 0.0, "ap": 0, "ml": 0})
+    r = ctx.next_event("ripples", state="NREM")
+    assert r["stepped"] is True

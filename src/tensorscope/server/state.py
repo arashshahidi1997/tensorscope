@@ -367,6 +367,14 @@ class ServerState:
             )
         if "time" not in da.coords:
             raise ValueError(f"track {name!r} needs a 'time' coordinate")
+        # state_names may arrive as a LIST attr (the natural xarray form);
+        # every reader splits a comma string, so normalize here — str() of a
+        # list produces "['a', 'b']" garbage labels (D4R round-3 retest #2).
+        state_names = da.attrs.get("state_names")
+        if isinstance(state_names, (list, tuple)):
+            da = da.copy()
+            da.attrs = dict(da.attrs)
+            da.attrs["state_names"] = ",".join(str(x).strip() for x in state_names)
         kind = track_kind(da)
         if kind == "categorical" and not str(da.attrs.get("state_names", "")).strip():
             raise ValueError(

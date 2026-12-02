@@ -139,7 +139,10 @@ def test_processing_meta_surfaces_silent_fallback(monkeypatch) -> None:
 
 
 def test_http_slice_meta_includes_display_transforms_and_processing() -> None:
-    app = create_app(_grid(), tensor_name="lfp", pair_mode=True)
+    # pair_mode=False: under --pair a units="uV" tensor now DEFAULTS to the
+    # native display (round 3 #7, test_pairing covers it) — this test is
+    # about the meta plumbing, so keep the legacy z-score path.
+    app = create_app(_grid(), tensor_name="lfp", pair_mode=False)
     client = TestClient(app)
     r = client.post(
         "/api/v1/tensors/lfp/slice",

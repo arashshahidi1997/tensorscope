@@ -88,6 +88,15 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     this.nAP = nAP;
     this.nML = nML;
 
+    // Zero-size grid (a spatial panel transiently routed to a non-grid
+    // tensor, or data not yet arrived): clear instead of crashing — a 0-width
+    // createImageData throws IndexSizeError and took the whole workspace down
+    // (D4R probe_lanes crash, 2026-12-02).
+    if (!(nAP > 0) || !(nML > 0)) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      return;
+    }
+
     // Audit A2: render the value tiles into an ImageData of native grid
     // resolution (nML × nAP), then drawImage onto the visible canvas. Default
     // is a nearest-neighbor upscale (smoothing=false) — matplotlib `imshow`'s

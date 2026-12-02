@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import glob
 import os
 import shutil
@@ -163,9 +164,10 @@ class PairContext:
 
         Drives the Chromium that playwright already cached (or any
         chrome/chromium on PATH) in one-shot headless screenshot mode.
-        ``wait_ms`` is a VIRTUAL time budget: the page timers and fetches are
-        fast-forwarded through that much page time before the capture, which
-        lets slice fetches land and canvases paint.
+        ``wait_ms`` is a REAL-time render budget: the page gets that long to
+        load, fetch slices and paint, then the capture fires. (A virtual-time
+        budget would never expire on this app — the open SSE /stream keeps
+        virtual time pending, which hung the first implementation.)
 
         ``url`` defaults to ``self.ui_url`` (pass ``ui_url=...`` at
         construction — the vite port, e.g. ``http://localhost:8702``, NOT the
@@ -187,33 +189,10 @@ class PairContext:
             )
         out = Path(path).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        # A private profile dir per shot: the default profile's singleton
-        # lock makes one-shot headless writes silently no-op when any other
-        # chromium (or a stale lock) holds it.
-        profile = tempfile.mkdtemp(prefix="tscope-shot-")
-        cmd = [
-            str(exe),
-            "--headless",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--hide-scrollbars",
-            f"--user-data-dir={profile}",
-            f"--window-size={int(width)},{int(height)}",
-            f"--virtual-time-budget={int(wait_ms)}",
-            f"--screenshot={out}",
-            str(target),
-        ]
-        try:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=wait_ms / 1000.0 + 60.0
-            )
-        finally:
-            shutil.rmtree(profile, ignore_errors=True)
-        if proc.returncode != 0 or not out.is_file():
-            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-            raise RuntimeError(
-                f"screenshot failed (exit {proc.returncode}): {' | '.join(tail)}"
-            )
+        png = _cdp_screenshot(
+            str(exe), str(target), width=int(width), height=int(height), wait_ms=int(wait_ms)
+        )
+        out.write_bytes(png)
         return {
             "path": str(out),
             "url": str(target),
@@ -477,6 +456,99 @@ class PairContext:
         )
         resp.raise_for_status()
         return resp.json()
+
+
+def _cdp_screenshot(
+    exe: str, url: str, *, width: int, height: int, wait_ms: int
+) -> bytes:
+    """Capture a page via the DevTools protocol (CDP).
+
+    The one-shot ``--screenshot`` CLI mode never captures while any network
+    connection is still pending — and the pair UI holds an SSE ``/stream``
+    open forever, so both ``--virtual-time-budget`` and ``--timeout`` hang or
+    skip the write. CDP sidesteps that: navigate, give the page ``wait_ms``
+    REAL milliseconds to fetch and paint, then ``Page.captureScreenshot``.
+    """
+    try:
+        from websockets.sync.client import connect  # bundled with uvicorn[standard]
+    except ImportError as exc:  # pragma: no cover — env without websockets
+        raise RuntimeError(
+            "screenshot needs the 'websockets' package (it ships with "
+            "uvicorn[standard]; pip install websockets)"
+        ) from exc
+
+    import json as _json
+    import time as _time
+    import urllib.request as _url
+
+    profile = tempfile.mkdtemp(prefix="tscope-shot-")
+    proc = subprocess.Popen(
+        [
+            exe,
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--hide-scrollbars",
+            f"--user-data-dir={profile}",
+            f"--window-size={width},{height}",
+            "--remote-debugging-port=0",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # The ws endpoint is announced on stderr: "DevTools listening on ws://…".
+        ws_browser = None
+        deadline = _time.monotonic() + 30.0
+        assert proc.stderr is not None
+        while _time.monotonic() < deadline:
+            line = proc.stderr.readline()
+            if not line:
+                if proc.poll() is not None:
+                    raise RuntimeError("chromium exited before DevTools came up")
+                continue
+            if "DevTools listening on" in line:
+                ws_browser = line.split("DevTools listening on", 1)[1].strip()
+                break
+        if not ws_browser:
+            raise RuntimeError("no DevTools endpoint within 30 s")
+        port = ws_browser.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[1]
+
+        # Find the page target's own ws endpoint.
+        with _url.urlopen(f"http://127.0.0.1:{port}/json", timeout=10) as resp:
+            targets = _json.loads(resp.read().decode("utf-8"))
+        page = next((t for t in targets if t.get("type") == "page"), None)
+        if page is None:
+            raise RuntimeError("no page target on the DevTools endpoint")
+
+        with connect(page["webSocketDebuggerUrl"], max_size=64 * 1024 * 1024) as ws:
+            msg_id = 0
+
+            def call(method: str, params: dict | None = None) -> dict:
+                nonlocal msg_id
+                msg_id += 1
+                ws.send(_json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+                while True:
+                    reply = _json.loads(ws.recv(timeout=60))
+                    if reply.get("id") == msg_id:
+                        if "error" in reply:
+                            raise RuntimeError(f"CDP {method}: {reply['error']}")
+                        return reply.get("result", {})
+
+            call("Page.enable")
+            call("Page.navigate", {"url": url})
+            _time.sleep(max(wait_ms, 0) / 1000.0)
+            shot = call("Page.captureScreenshot", {"format": "png"})
+        return base64.b64decode(shot["data"])
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(profile, ignore_errors=True)
 
 
 def _find_chromium() -> str | None:
