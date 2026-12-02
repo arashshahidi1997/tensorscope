@@ -183,7 +183,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // pre-extracted shape the view consumes directly (no v1 long-format decode).
   const timeseriesV2Query = useV2TimeseriesQuery(
     tensorFor("timeseries"),
-    flags.hasTimeseries
+    flags.hasTimeseries && timeCoord
       ? withFocus({
           ...timeseriesBaseReq,
           ...(tsChannels ? { channels: tsChannels } : {}),
@@ -214,7 +214,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // profile with the depth coord. No v2 extractor yet → stays v1.
   const depthMapSliceQuery = useSliceQuery(
     tensorFor("depth_map"),
-    flags.hasDepthMap
+    flags.hasDepthMap && timeCoord
       ? makeDefaultSliceRequest(depthCsd ? "csd" : "depth_map", selectionDraft, safeWindow)
       : null,
   );
@@ -222,7 +222,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // extractor yet → stays v1.
   const rasterSliceQuery = useSliceQuery(
     tensorFor("raster"),
-    flags.hasRaster ? makeDefaultSliceRequest("raster", selectionDraft, safeWindow) : null,
+    flags.hasRaster && timeCoord ? makeDefaultSliceRequest("raster", selectionDraft, safeWindow) : null,
   );
   // trajectory: full-session position path (time, axis). Pinned full-range
   // request (like the navigator) so the whole arena is visible and the query
@@ -242,7 +242,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // slicer yet → stays v1.
   const spectrogramSliceQuery = useSliceQuery(
     tensorFor("spectrogram"),
-    flags.hasSpectrogram ? makeDefaultSliceRequest("spectrogram", selectionDraft, safeWindow) : null,
+    flags.hasSpectrogram && timeCoord ? makeDefaultSliceRequest("spectrogram", selectionDraft, safeWindow) : null,
   );
   // Tier-2 deprioritization gate (P5): hold the expensive spectral queries
   // until the cheap Tier-0 timeseries query has settled, so a scrub/pan
@@ -260,7 +260,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     // psd_live is one cube feeding three sub-views (heatmap/curve/spatial); they
     // must share a tensor, so it routes off the heatmap slot's override.
     tensorFor("psd_heatmap"),
-    flags.hasPSDLive && !tier0Pending
+    flags.hasPSDLive && !tier0Pending && timeCoord
       ? makePSDLiveRequest(
           selectionDraft,
           psd.windowS,
@@ -278,7 +278,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // timeseries / navigator visible range once it settles.
   const spectrogramLiveV2Query = useV2SpectrogramQuery(
     tensorFor("spectrogram_live"),
-    flags.hasSpectrogramLive
+    flags.hasSpectrogramLive && timeCoord
       ? withFocus(
           makeSpectrogramLiveRequest(selectionDraft, expensiveSafeWindow, {
             fmin_hz: spec.fmin,
@@ -302,7 +302,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // Fires only when a band preset is active. Reuses the timeseries shape —
   // server applies `bandpass` after slicing.
   const bandpassRequest =
-    flags.hasTimeseries && activeBand
+    flags.hasTimeseries && activeBand && timeCoord
       ? withFocus({
           ...timeseriesBaseReq,
           bandpass: { lo_hz: activeBand[0], hi_hz: activeBand[1] },
@@ -321,7 +321,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // is intentionally NOT applied — the npx lane shows all channels (C5).
   const timeseriesNpxV2Query = useV2TimeseriesQuery(
     tensorFor("timeseries_npx"),
-    flags.hasTimeseriesNpx
+    flags.hasTimeseriesNpx && timeCoord
       ? makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord))
       : null,
     "TimeseriesNpx",
@@ -330,7 +330,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // bandpass query is pinned to the `timeseries` slot's tensor, so the second
   // lane showed raw traces whatever the band. Same band, the lane's request.
   const bandpassNpxRequest =
-    flags.hasTimeseriesNpx && activeBand
+    flags.hasTimeseriesNpx && activeBand && timeCoord
       ? {
           ...makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord)),
           bandpass: { lo_hz: activeBand[0], hi_hz: activeBand[1] },
@@ -343,7 +343,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   );
   const spectrogramNpxV2Query = useV2SpectrogramQuery(
     tensorFor("spectrogram_npx"),
-    flags.hasSpectrogramNpx
+    flags.hasSpectrogramNpx && timeCoord
       ? makeSpectrogramLiveRequest(selectionDraft, expensiveSafeWindow, {
           fmin_hz: spec.fmin,
           fmax_hz: spec.fmax,

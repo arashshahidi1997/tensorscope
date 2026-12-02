@@ -134,6 +134,7 @@ export function usePairingStream(
     let stopped = false;
 
     const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    let consecutiveErrors = 0;
     const loop = async () => {
       while (!stopped) {
         try {
@@ -141,20 +142,42 @@ export function usePairingStream(
             prev === null
               ? "/api/v1/pair/ui"
               : `/api/v1/pair/ui?wait_rev=${prev.rev}&timeout_s=25`;
-          const resp = await doFetch(url, { headers: { Accept: "application/json" } });
+          // priority "high": during a switch burst the browser queues many
+          // slice fetches on the same 6-connection HTTP/1.1 budget — the
+          // re-armed long-poll must jump that queue or the burst's later
+          // legs wait behind megabyte slices (D4R: one direction 1.7 s).
+          const resp = await doFetch(url, {
+            headers: { Accept: "application/json" },
+            ...( { priority: "high" } as RequestInit ),
+          });
           if (!resp.ok) throw new Error(`pair/ui ${resp.status}`);
           const ui = (await resp.json()) as PairUiDTO;
           if (stopped) return;
-          if (prev === null || ui.rev !== prev.rev) {
-            applyPairUiDiff(ui, prev, queryClient);
+          consecutiveErrors = 0;
+          const changed = prev === null || ui.rev !== prev.rev;
+          if (changed) {
+            // Apply failures must NOT trigger the fetch backoff: one throwing
+            // store update would otherwise stall the whole sync loop for 2 s
+            // per cycle. Advance `prev` regardless so the next poll holds.
+            try {
+              applyPairUiDiff(ui, prev, queryClient);
+            } catch (err) {
+              console.warn("pair/ui apply failed", err);
+            }
             prev = ui;
+            // Re-arm IMMEDIATELY after a change: a stale wait_rev returns at
+            // once, so a multi-call agent burst drains in back-to-back
+            // round-trips instead of one per breather.
+            continue;
           }
-          // Small breather so a server that answers instantly (old build
-          // ignoring wait_rev, or a timeout return) can't hot-loop the tab.
-          await sleep(prev === null ? 0 : 100);
+          // Timeout return (rev unchanged) or an old build ignoring
+          // wait_rev: small breather so the tab can't hot-loop.
+          await sleep(100);
         } catch {
-          // Server away / proxy hiccup — back off, then resume.
-          await sleep(errorBackoffMs);
+          // Server away / proxy hiccup — quick first retry (transient drops
+          // are common mid-burst), then the configured backoff.
+          consecutiveErrors += 1;
+          await sleep(consecutiveErrors === 1 ? 250 : errorBackoffMs);
         }
       }
     };
