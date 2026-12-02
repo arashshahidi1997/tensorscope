@@ -960,7 +960,11 @@ export function TimeseriesSliceView({
             },
             axes: [
               {
-                label: "Time (s)",
+                // From the CURRENT mode: the toggle effect only fires on mode
+                // changes, so a chart rebuilt mid-session (tensor switch,
+                // structural change) must not revert to the absolute label
+                // while ticks stay event-relative (D4R nit).
+                label: timeAxisModeRef.current === "event" ? "Time from event" : "Time (s)",
                 labelSize: 14,
                 stroke: "#8b949e",
                 ticks: { stroke: "#30363d" },
