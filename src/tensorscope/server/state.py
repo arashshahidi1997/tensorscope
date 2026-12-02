@@ -2356,7 +2356,16 @@ def compute_channel_scale(
     # Degenerate channels (flat / near-constant IQR): fall back to std, then 1.0,
     # so we never divide by zero or NaN.
     scale = np.where(np.isfinite(scale) & (scale > 0), scale, std)
-    scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
+    # Dead (all-NaN) channels keep a NaN scale: the old 1.0 placeholder
+    # leaked into the native display's robust-median default offset and
+    # biased it toward zero when many channels are dead (D4R round 5 #5 —
+    # "base it on good channels only"). Alive-but-flat channels still get
+    # the 1.0 floor so the z-score never divides by zero; a dead channel's
+    # values are NaN anyway, so a NaN scale changes nothing it renders.
+    alive = np.isfinite(p50)
+    scale = np.where(
+        np.isfinite(scale) & (scale > 0), scale, np.where(alive, 1.0, np.nan)
+    )
     center = np.where(np.isfinite(p50), p50, 0.0)
     non_time_dims = [d for d in sub.dims if d != "time"]
     coords = {d: sub.coords[d] for d in non_time_dims if d in sub.coords}

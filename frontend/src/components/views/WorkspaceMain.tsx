@@ -226,6 +226,17 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   // (activeViews non-empty) we respect that explicit set instead.
   const gridSlotViews = layoutViewIds(gridLayout);
   const multiProbeLayout = gridLayout === "probe_lanes";
+  // A view explicitly listed by the agent/user whose SLOT is routed at a
+  // different tensor is available when THAT tensor supports it — e.g. in
+  // probe_lanes with the active tensor a (time, channel) pair, spatial_map
+  // routed at the ecog grid must still show (D4R round 5 #1). The data and
+  // electrodes queries already follow the routed tensor.
+  const routedSupports = (viewId: string): boolean => {
+    const routed = panelTensorOverrides[viewId];
+    if (!routed || routed === selectedTensor) return false;
+    const summary = stateQuery.data?.tensors.find((t) => t.name === routed);
+    return summary ? getAvailableViews(summary).some((d) => d.id === viewId) : false;
+  };
   const effectiveActiveViews =
     activeViews.length === 0
       ? multiProbeLayout
@@ -239,7 +250,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         // default. Toggling it via the view pills adds it to `activeViews`,
         // which takes the explicit branch below and renders it in its slot.
         : availableViews.filter((v) => gridSlotViews.has(v) && !OPT_IN_VIEWS.has(v))
-      : activeViews.filter((v) => availableViews.includes(v));
+      : activeViews.filter((v) => availableViews.includes(v) || routedSupports(v));
   const hasTimeseries = effectiveActiveViews.includes("timeseries");
   const hasSpatial = effectiveActiveViews.includes("spatial_map");
   const hasDepthMap = effectiveActiveViews.includes("depth_map");

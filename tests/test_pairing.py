@@ -1119,3 +1119,28 @@ def test_time_offset_shifts_slice_window() -> None:
     assert client.put(
         "/api/v1/pair/time_offset/nope", json={"offset_s": 1.0}
     ).status_code == 404
+
+
+def test_channel_scale_excludes_dead_channels_from_offset_default() -> None:
+    """Round 5 #5: dead (all-NaN) channels must not drag the native display's
+    default offset down via a 1.0 placeholder scale."""
+    from tensorscope.server.state import compute_channel_scale, native_offset
+
+    rng = np.random.default_rng(4)
+    data = rng.normal(0.0, 100.0, size=(2000, 8)).astype(np.float32)
+    data[:, :4] = np.nan  # half the channels dead
+    da = xr.DataArray(
+        data,
+        dims=("time", "channel"),
+        coords={"time": np.arange(2000) / 250.0, "channel": np.arange(8)},
+    )
+    center, scale = compute_channel_scale(da)
+    assert np.isnan(np.asarray(scale.values)[:4]).all()
+    good_scales = np.asarray(scale.values)[4:]
+    assert np.isfinite(good_scales).all() and (good_scales > 50).all()
+
+    # The derived default offset reflects the GOOD channels' scale (≈2×),
+    # not a median halved by the dead channels' placeholder 1.0s.
+    _, used = native_offset(da, offset=None, gain=1.0, scale_hint=scale)
+    assert used == pytest.approx(2.0 * float(np.nanmedian(good_scales)), rel=1e-6)
+    assert used > 100  # the old placeholder bias gave ~2×median(…,1,1,1,1,…)
