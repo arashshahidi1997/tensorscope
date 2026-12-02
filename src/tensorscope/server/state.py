@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import base64
 import json
 import logging
@@ -142,6 +143,11 @@ class ServerState:
     # alongside the LOD ladder. Initialized in __post_init__ for deepcopy isolation.
     _channel_scale_cache: dict = None  # type: ignore[assignment]
     _subscribers: list[_Subscriber] = field(default_factory=list)
+    # Long-poll waiters on the rev counter (GET /pair/ui?wait_rev=…): one
+    # (loop, future) per held request, resolved from publish() across the
+    # sync-route threadpool boundary. Push-equivalent latency through proxy
+    # chains that buffer SSE (D4R: the 2 s poll was the tensor-switch blank).
+    _rev_waiters: list = field(default_factory=list)
     # Monotonic state-change counter (agent-pairing): bumped on every publish,
     # with or without live subscribers, so a cheap poll of GET /pair/ui can
     # detect changes even when an intermediate proxy buffers the SSE stream.
@@ -257,6 +263,32 @@ class ServerState:
         return ViewportDTO.from_viewport(self.app_state.viewport)
 
     # ── agent-pairing control surface (/pair router) ─────────────────────
+    async def wait_for_rev_change(self, rev: int, timeout_s: float) -> None:
+        """Hold until ``_rev`` exceeds ``rev`` or ``timeout_s`` passes.
+
+        Long-poll support for GET /pair/ui: the browser re-issues the request
+        as soon as it returns, so an agent action reaches the page within one
+        round-trip instead of a poll interval.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self._rev <= rev:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            waiter_loop = asyncio.get_running_loop()
+            fut: "asyncio.Future[None]" = waiter_loop.create_future()
+            entry = (waiter_loop, fut)
+            self._rev_waiters.append(entry)
+            try:
+                await asyncio.wait_for(fut, timeout=remaining)
+            except asyncio.TimeoutError:
+                return
+            finally:
+                try:
+                    self._rev_waiters.remove(entry)
+                except ValueError:
+                    pass
+
     def pair_ui_dto(self) -> PairUiDTO:
         """Snapshot of the agent-drivable UI state + the change counter."""
         avail: list[str] | None = None
@@ -511,6 +543,16 @@ class ServerState:
     def publish(self, event_type: str, payload: Any) -> None:
         """Broadcast an event to all subscribers. Safe to call from sync routes."""
         self._rev += 1  # poll fallback sees the change even with no SSE subscriber
+        # Wake long-poll waiters (cheap no-op when none are held).
+        for entry in list(self._rev_waiters):
+            waiter_loop, fut = entry
+            try:
+                waiter_loop.call_soon_threadsafe(_resolve_rev_future, fut)
+            except Exception:  # noqa: BLE001 — loop closed; drop the waiter
+                try:
+                    self._rev_waiters.remove(entry)
+                except ValueError:
+                    pass
         if not self._subscribers:
             return
         message = {"type": event_type, "payload": payload}
@@ -1313,6 +1355,12 @@ def tensor_meta(node: TensorNode) -> TensorMetaDTO:
         coords=[coord_summary(node.data, dim) for dim in node.data.dims if dim in node.data.coords],
         attrs=_attrs_json(node.data),
     )
+
+
+def _resolve_rev_future(fut: "asyncio.Future[None]") -> None:
+    """Resolve a long-poll waiter exactly once (publish may race the timeout)."""
+    if not fut.done():
+        fut.set_result(None)
 
 
 def filter_event_df(

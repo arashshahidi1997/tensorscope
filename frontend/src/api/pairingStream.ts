@@ -117,43 +117,51 @@ export function usePairingStream(
     };
   }, [queryClient, options.eventSourceCtor, options.url]);
 
-  // Poll fallback + boot sync: GET /pair/ui carries a monotonic rev counter.
-  // The FIRST response applies the server's viewport / UI controls (a fresh
-  // page honours what the agent framed); later responses apply only fields
-  // whose VALUES changed between polls, so a user's local pan is never
-  // stomped by a stale server snapshot (frictions 1 + 6).
+  // LONG-POLL sync + boot: GET /pair/ui carries a monotonic rev counter, and
+  // with ?wait_rev=<last seen> the server HOLDS the request until something
+  // changes (or ~25 s pass), so an agent action lands within one round-trip
+  // even where proxies buffer SSE — the fixed 2 s poll was the dominant
+  // tensor-switch latency (D4R: 2.2–2.6 s, target < 300 ms). The FIRST
+  // response applies the server's viewport / UI controls (a fresh page
+  // honours what the agent framed); later responses apply only fields whose
+  // VALUES changed, so a user's local pan is never stomped.
   useEffect(() => {
-    const intervalMs = options.pollIntervalMs ?? 2000;
-    if (intervalMs <= 0) return;
+    const errorBackoffMs = options.pollIntervalMs ?? 2000;
+    if (errorBackoffMs <= 0) return;
     const doFetch = options.fetchFn ?? (typeof fetch !== "undefined" ? fetch : null);
     if (!doFetch) return;
     let prev: PairUiDTO | null = null;
     let stopped = false;
-    let inflight = false;
 
-    const tick = async () => {
-      if (stopped || inflight) return;
-      inflight = true;
-      try {
-        const resp = await doFetch("/api/v1/pair/ui", { headers: { Accept: "application/json" } });
-        if (!resp.ok) return;
-        const ui = (await resp.json()) as PairUiDTO;
-        if (stopped) return;
-        if (prev !== null && ui.rev === prev.rev) return;
-        applyPairUiDiff(ui, prev, queryClient);
-        prev = ui;
-      } catch {
-        // Server away / proxy hiccup — try again next tick.
-      } finally {
-        inflight = false;
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const loop = async () => {
+      while (!stopped) {
+        try {
+          const url =
+            prev === null
+              ? "/api/v1/pair/ui"
+              : `/api/v1/pair/ui?wait_rev=${prev.rev}&timeout_s=25`;
+          const resp = await doFetch(url, { headers: { Accept: "application/json" } });
+          if (!resp.ok) throw new Error(`pair/ui ${resp.status}`);
+          const ui = (await resp.json()) as PairUiDTO;
+          if (stopped) return;
+          if (prev === null || ui.rev !== prev.rev) {
+            applyPairUiDiff(ui, prev, queryClient);
+            prev = ui;
+          }
+          // Small breather so a server that answers instantly (old build
+          // ignoring wait_rev, or a timeout return) can't hot-loop the tab.
+          await sleep(prev === null ? 0 : 100);
+        } catch {
+          // Server away / proxy hiccup — back off, then resume.
+          await sleep(errorBackoffMs);
+        }
       }
     };
 
-    void tick();
-    const timer = setInterval(() => void tick(), intervalMs);
+    void loop();
     return () => {
       stopped = true;
-      clearInterval(timer);
     };
   }, [queryClient, options.pollIntervalMs, options.fetchFn]);
 

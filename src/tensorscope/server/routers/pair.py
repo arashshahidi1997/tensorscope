@@ -14,7 +14,7 @@ See ``docs/log/issue/issue-arash-20261201-212903-584060.md`` (frictions
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 
 from tensorscope.server.models import (
     ApiErrorDTO,
@@ -49,8 +49,22 @@ _DEFAULT_EVENT_WINDOW_S = 3.0
 
 
 @router.get("/ui", response_model=PairUiDTO)
-def get_pair_ui(session: SessionState = SessionStateDep) -> PairUiDTO:
+async def get_pair_ui(
+    session: SessionState = SessionStateDep,
+    wait_rev: int | None = Query(default=None, ge=0),
+    timeout_s: float = Query(default=25.0, gt=0.0, le=30.0),
+) -> PairUiDTO:
+    """Snapshot of the pair UI state; with ``wait_rev``, a LONG POLL.
+
+    ``wait_rev=<last seen rev>`` holds the request until the rev counter
+    moves past it (any published change) or ``timeout_s`` passes, then
+    returns the current snapshot either way. The browser loops on this, so
+    agent actions land within one round-trip even where proxies buffer SSE
+    (the 2 s fixed poll was the dominant tensor-switch latency).
+    """
     _, state = session
+    if wait_rev is not None and state._rev <= wait_rev:
+        await state.wait_for_rev_change(wait_rev, timeout_s)
     return state.pair_ui_dto()
 
 

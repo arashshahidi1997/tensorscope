@@ -1252,3 +1252,49 @@ def test_time_axis_control() -> None:
     ui = ctx.set_time_axis("absolute")
     assert ui["time_axis"] == "absolute"
     assert client.put("/api/v1/pair/time_axis", json={"mode": "bogus"}).status_code == 422
+
+
+def test_pair_ui_long_poll() -> None:
+    """Latency round: GET /pair/ui?wait_rev=N holds until a change (or the
+    timeout), so agent actions reach the browser in one round-trip instead of
+    a fixed 2 s poll (the dominant tensor-switch latency)."""
+    import threading
+    import time as _time
+
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    # Bump the counter past zero so "stale wait_rev" is testable (a fresh
+    # app has rev 0, and wait_rev=0 would legitimately hold).
+    client.put("/api/v1/pair/channels", json={"channels": [0, 1]})
+    rev0 = client.get("/api/v1/pair/ui").json()["rev"]
+    assert rev0 >= 1
+
+    # Already-stale wait_rev returns immediately with the newer snapshot.
+    t0 = _time.monotonic()
+    ui = client.get(f"/api/v1/pair/ui?wait_rev={rev0 - 1}").json()
+    assert ui["rev"] == rev0
+    assert _time.monotonic() - t0 < 1.0
+
+    # No change: the hold lasts ~timeout_s, then returns the same rev.
+    t0 = _time.monotonic()
+    ui = client.get(f"/api/v1/pair/ui?wait_rev={rev0}&timeout_s=0.3").json()
+    elapsed = _time.monotonic() - t0
+    assert ui["rev"] == rev0
+    assert 0.2 < elapsed < 2.0
+
+    # A publish while held wakes the waiter well before the timeout.
+    result: dict = {}
+
+    def held() -> None:
+        t = _time.monotonic()
+        r = client.get(f"/api/v1/pair/ui?wait_rev={rev0}&timeout_s=10")
+        result["elapsed"] = _time.monotonic() - t
+        result["rev"] = r.json()["rev"]
+
+    th = threading.Thread(target=held)
+    th.start()
+    _time.sleep(0.25)  # let the hold register
+    client.put("/api/v1/pair/views", json={"views": ["timeseries"]})
+    th.join(timeout=10)
+    assert not th.is_alive()
+    assert result["rev"] > rev0
+    assert result["elapsed"] < 5.0  # woke on the publish, not the 10 s timeout
