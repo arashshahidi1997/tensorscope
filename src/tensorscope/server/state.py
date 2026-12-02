@@ -34,6 +34,7 @@ from tensorscope.server.models import (
     ElectrodeLayoutDTO,
     EventStreamMetaDTO,
     EventStyleDTO,
+    PairFidelityDTO,
     LayoutDTO,
     PairDisplayDTO,
     PairUiDTO,
@@ -154,6 +155,18 @@ class ServerState:
     # frontend's own pin state (user-managed, persisted) is left alone.
     event_streams: list[str] | None = None
     display_params: dict[str, PairDisplayDTO] = field(default_factory=dict)
+    # Friction 6 (pair round 2): per-tensor fidelity of the last served
+    # time-windowed slice (effective fs, decimation vs native, units, display
+    # mode) — read back via /pair/ui so a coarse or mis-scaled display is
+    # detectable by the driving agent instead of merely looking plausible.
+    slice_fidelity: dict[str, PairFidelityDTO] = field(default_factory=dict)
+    # Agent-chosen sidebar tab (None = never touched). Friction 2: lets the
+    # pair agent surface non-grid panels (the event table lives in a tab).
+    sidebar_tab: str | None = None
+    # Agent-chosen grid preset + per-slot tensor routing (friction 4:
+    # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
+    grid_layout: str | None = None
+    panel_tensors: dict[str, str] = field(default_factory=dict)
     # Per-tensor channel masks (flat channel ids: ml*n_ap+ap for grid, or channel idx).
     # Stored as sorted lists rather than sets so deepcopy + JSON round-trip is stable.
     channel_masks: dict[str, list[int]] = field(default_factory=dict)
@@ -239,6 +252,10 @@ class ServerState:
             active_views=list(self.active_views) if self.active_views is not None else None,
             event_streams=list(self.event_streams) if self.event_streams is not None else None,
             display=dict(self.display_params),
+            fidelity=dict(self.slice_fidelity),
+            sidebar_tab=self.sidebar_tab,
+            grid_layout=self.grid_layout,
+            panel_tensors=dict(self.panel_tensors),
         )
 
     def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
@@ -293,6 +310,63 @@ class ServerState:
             viewport = self.update_viewport(lo, hi)
             self.publish("viewport_changed", viewport.model_dump(mode="json"))
         return name
+
+    def set_pair_layout(
+        self, grid_layout: str | None, panel_tensors: dict[str, str] | None
+    ) -> None:
+        """Set the grid preset and/or per-slot tensor routing (friction 4).
+
+        Unknown tensor names are a ValueError (→ 400) so a typo is loud.
+        ``panel_tensors={}`` clears the routing; ``None`` leaves it as is.
+        """
+        if panel_tensors is not None:
+            registered = set(self.app_state.tensors.list())
+            for slot, tensor in panel_tensors.items():
+                if tensor not in registered:
+                    raise ValueError(
+                        f"panel_tensors[{slot!r}]: unknown tensor {tensor!r} "
+                        f"(registered: {sorted(registered)})"
+                    )
+            self.panel_tensors = dict(panel_tensors)
+        if grid_layout is not None:
+            self.grid_layout = str(grid_layout)
+        self.publish(
+            "layout_changed",
+            {"grid_layout": self.grid_layout, "panel_tensors": dict(self.panel_tensors)},
+        )
+
+    def set_sidebar_tab(self, tab: str) -> str:
+        """Point the user's sidebar at a tab (friction 2: event table)."""
+        self.sidebar_tab = str(tab)
+        self.publish("sidebar_changed", {"tab": self.sidebar_tab})
+        return self.sidebar_tab
+
+    def register_track(self, name: str, da: xr.DataArray) -> dict[str, Any]:
+        """Register a runtime context track (pair round 2, friction 2).
+
+        Validates the 1-D ``(time,)`` shape; a categorical track named
+        ``"brainstate"`` also becomes the session's brainstate source so the
+        hypnogram strip and brainstate overlays work for agent-fed sessions
+        (the back-compat ``/brainstates`` router reads ``self.brainstates``).
+        """
+        if tuple(str(d) for d in da.dims) != ("time",):
+            raise ValueError(
+                f"track {name!r} must be 1-D with dims ('time',), got {tuple(da.dims)}"
+            )
+        if "time" not in da.coords:
+            raise ValueError(f"track {name!r} needs a 'time' coordinate")
+        kind = track_kind(da)
+        if kind == "categorical" and not str(da.attrs.get("state_names", "")).strip():
+            raise ValueError(
+                f"categorical track {name!r} needs a 'state_names' attr "
+                "(comma-separated labels)"
+            )
+        self.tracks[name] = da
+        if name == "brainstate" and kind == "categorical":
+            self.brainstates = da
+        meta = track_meta(name, da)
+        self.publish("tracks_changed", {"name": name, "kind": kind})
+        return meta
 
     def set_event_streams(self, streams: list[str] | None) -> list[str] | None:
         """Set which event streams overlay the timeseries (ValueError → 400).
@@ -624,6 +698,7 @@ class ServerState:
         cached = self._view_result_cache.get(key)
         if cached is not None:
             self._view_result_cache.move_to_end(key)
+            self._record_slice_fidelity(name, request, cached[0], cached[1])
             return cached
         result = self._prepare_slice_uncached(name, request)
         # Strip internal lazy-source markers (the navigator-overview DataArray and
@@ -634,7 +709,61 @@ class ServerState:
         self._view_result_cache.move_to_end(key)
         while len(self._view_result_cache) > _VIEW_RESULT_CACHE_MAX:
             self._view_result_cache.popitem(last=False)
+        self._record_slice_fidelity(name, request, result[0], result[1])
         return result
+
+    def _record_slice_fidelity(
+        self,
+        name: str,
+        request: TensorSliceRequestDTO,
+        source: xr.DataArray,
+        sliced: xr.DataArray,
+    ) -> None:
+        """Record what the last time-windowed slice ACTUALLY served (friction 6).
+
+        Advisory only — never fails a slice. Runs on cache hits too so the
+        read-back always describes the most recently served window.
+        """
+        if request.view_type not in ("timeseries", "navigator") or request.time_range is None:
+            return
+        try:
+            n_time = int(sliced.sizes.get("time", 0))
+            t0, t1 = float(request.time_range[0]), float(request.time_range[1])
+            window_s = t1 - t0
+            effective_fs = (
+                (n_time - 1) / window_s if window_s > 0 and n_time > 1 else None
+            )
+            native_fs = None
+            attr_fs = source.attrs.get("fs")
+            if attr_fs is not None and float(attr_fs) > 0:
+                native_fs = float(attr_fs)
+            elif "time" in source.coords and int(source.coords["time"].size) > 1:
+                # First ~100 samples suffice for a uniform-grid estimate and
+                # stay cheap on lazy/memmap recordings (coords are in memory).
+                tv = np.asarray(source.coords["time"].values[:101], dtype=float)
+                dt = float(np.median(np.diff(tv)))
+                if dt > 0:
+                    native_fs = 1.0 / dt
+            decimation = (
+                native_fs / effective_fs
+                if native_fs is not None and effective_fs is not None and effective_fs > 0
+                else None
+            )
+            display = self.display_params.get(name)
+            units = source.attrs.get("units")
+            self.slice_fidelity[name] = PairFidelityDTO(
+                view_type=request.view_type,
+                window_s=window_s if window_s > 0 else None,
+                n_time=n_time or None,
+                effective_fs=effective_fs,
+                native_fs=native_fs,
+                decimation=decimation,
+                units=str(units) if units is not None else None,
+                display_mode=display.mode if display is not None else "zscore",
+                downsample=request.downsample.value,
+            )
+        except Exception:  # pragma: no cover — advisory, never fatal
+            return
 
     def _prepare_slice_uncached(
         self, name: str, request: TensorSliceRequestDTO

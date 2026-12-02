@@ -696,6 +696,22 @@ class TensorPostDTO(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class TrackPostDTO(BaseModel):
+    """Body for POST /tracks — runtime context-track injection (pair round 2).
+
+    ``payload`` is a 1-D ``(time,)`` DataArray in the pairing wire envelope.
+    A categorical track (integer codes + ``state_names`` attr, or
+    ``track_kind="categorical"``) named ``"brainstate"`` also becomes the
+    session's brainstate source, so the hypnogram strip and NREM overlays
+    light up for agent-fed sessions.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    payload: dict[str, Any]
+
+
 class EventStreamPostDTO(BaseModel):
     """Body for POST /events — runtime event-stream injection.
 
@@ -937,6 +953,15 @@ class PairEventStepDTO(BaseModel):
     stream: str = Field(min_length=1)
     direction: Literal["next", "prev"] = "next"
     window_s: float | None = Field(default=None, gt=0.0)
+    # Attribute filter (round-2 friction 3): a pandas ``DataFrame.query``
+    # expression over the stream's columns, e.g.
+    # ``"dg_over_ca1 < 2 & above_h & -90 <= phase <= 0"``. Note pandas ``in``
+    # is MEMBERSHIP (``x in [1, 2]``), not a range — use chained comparison
+    # for ranges. A bad expression is a 400 naming the error.
+    where: str | None = None
+    # Brainstate filter: keep only events whose time falls in this state's
+    # intervals (per the session's brainstate track), e.g. ``"NREM"``.
+    state: str | None = None
     # Past the last (or before the first) event: wrap to the other end
     # instead of returning stepped=False with the state untouched.
     wrap: bool = False
@@ -950,8 +975,57 @@ class PairEventStepResultDTO(BaseModel):
     time: float | None = None
     stepped: bool = False
     n_events: int = Field(ge=0)
+    # Events matching the where/state filter (== n_events when unfiltered).
+    n_matching: int | None = None
+    # Echo of the applied filter, for read-back/provenance.
+    where: str | None = None
+    state: str | None = None
     selection: SelectionDTO | None = None
     viewport: ViewportDTO | None = None
+
+
+class PairFidelityDTO(BaseModel):
+    """What the last time-windowed slice ACTUALLY served for one tensor.
+
+    The pair-mode "plausible but wrong display" guard (round-2 friction 6):
+    a driving agent can read back the effective sample rate, the decimation
+    factor versus the native rate, the units, and the display mode, instead
+    of trusting that a rendered trace is full fidelity.
+    """
+
+    view_type: str
+    window_s: float | None = None
+    n_time: int | None = None
+    effective_fs: float | None = None
+    native_fs: float | None = None
+    # native_fs / effective_fs (>= 1.0 means decimated); None when unknown.
+    decimation: float | None = None
+    units: str | None = None
+    display_mode: str = "zscore"
+    downsample: str = "minmax"
+
+
+class PairLayoutDTO(BaseModel):
+    """PUT /pair/layout — grid preset + per-panel tensor routing (friction 4).
+
+    ``grid_layout`` picks a view-grid preset (``probe_lanes`` = ECoG + NPX
+    lanes on the shared time axis). ``panel_tensors`` maps slot ids (e.g.
+    ``timeseries``, ``timeseries_npx``, ``depth_map``, ``spectrogram_npx``)
+    to registered tensor names — unknown tensors are a 400. Omitted fields
+    leave that half untouched; ``panel_tensors={}`` clears the overrides.
+    """
+
+    grid_layout: (
+        Literal["default", "signal_space", "spectral", "events", "probe_lanes"] | None
+    ) = None
+    panel_tensors: dict[str, str] | None = None
+
+
+class PairSidebarDTO(BaseModel):
+    """PUT /pair/sidebar — point the user's sidebar at a tab (e.g. the event
+    table) so the agent can bring a non-grid panel on screen."""
+
+    tab: Literal["explore", "graph", "tensors", "events", "pipeline"]
 
 
 class PairUiDTO(BaseModel):
@@ -969,3 +1043,10 @@ class PairUiDTO(BaseModel):
     active_views: list[str] | None = None
     event_streams: list[str] | None = None
     display: dict[str, PairDisplayDTO] = Field(default_factory=dict)
+    # Per-tensor fidelity of the last served time-windowed slice (friction 6).
+    fidelity: dict[str, PairFidelityDTO] = Field(default_factory=dict)
+    # Agent-chosen sidebar tab, or None = untouched (friction 2: event table).
+    sidebar_tab: str | None = None
+    # Agent-chosen grid preset + per-slot tensor routing (friction 4).
+    grid_layout: str | None = None
+    panel_tensors: dict[str, str] = Field(default_factory=dict)

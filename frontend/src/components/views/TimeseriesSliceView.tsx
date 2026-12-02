@@ -24,6 +24,7 @@ import { COINCIDENCE_COLOR } from "./eventStreamColors";
 import { resolveEventSpan } from "./eventFilterLogic";
 import { restackBandpassToRawMean } from "./timeseriesBandpass";
 import { seriesKeyFlatId } from "./timeseriesMask";
+import { describeSliceFidelity } from "./sliceFidelity";
 
 const COLORS = ["#d3ff68", "#73d2de", "#ff9770", "#c492ff", "#f4d35e", "#8bd450", "#ff6b9d", "#a8e6cf"];
 
@@ -1463,6 +1464,14 @@ export function TimeseriesSliceView({
   if (procStatus?.requested && !procStatus.applied) {
     fidelityNotices.push(`processing failed — rendering raw data: ${procStatus.error ?? "unknown error"}`);
   }
+  // Friction 6 (pair round 2): always-on rate/units chip derived from the
+  // DECODED slice — a decimated or unit-less display must say so on screen.
+  const fidelityChip = describeSliceFidelity(
+    times,
+    v2Data?.meta?.attrs?.["fs"],
+    v2Data?.meta?.units ?? slice?.meta?.units,
+  );
+  if (fidelityChip) fidelityNotices.push(fidelityChip);
 
   return (
     <div ref={rootRef} style={{ position: "relative", height: "100%", display: "flex", flexDirection: "column" }}>

@@ -682,3 +682,310 @@ def test_event_stream_style_explicitness_survives_roundtrip() -> None:
     bare2 = EventStream.from_dict(bare.to_dict())
     assert styled2.explicit_style and styled2.style.color == "#123456"
     assert not bare2.explicit_style
+
+
+def _adapter_grid_tensor() -> xr.DataArray:
+    """The pixecog adapter contract: (time, ML, AP) float32 µV grid, bad
+    channels NaN, `good` (ML, AP) bool coord, loader attrs."""
+    rng = np.random.default_rng(1)
+    data = rng.normal(0.0, 80.0, size=(200, 4, 4)).astype(np.float32)
+    good = np.ones((4, 4), dtype=bool)
+    good[2, 1] = False
+    data[:, 2, 1] = np.nan  # bad channel: NaN is the display mechanism
+    return xr.DataArray(
+        data,
+        dims=("time", "ML", "AP"),
+        coords={
+            "time": np.arange(200) / 1250.0,
+            "ML": np.arange(4),
+            "AP": np.arange(4),
+            "good": (("ML", "AP"), good),
+        },
+        attrs={
+            "fs": 1250.0, "units": "uV", "clock": "ecog",
+            "subject": "sub-05", "session": "ses-14", "task": "sleep",
+            "stage": "day4", "uv_per_count": 0.195, "source": "pixecog adapter",
+        },
+        name="ecog_grid",
+    )
+
+
+def _adapter_npix_tensor() -> xr.DataArray:
+    """(time, channel) float32 with string channel labels + `depth` coord
+    (plus the adapter's unread numeric siblings)."""
+    rng = np.random.default_rng(2)
+    labels = ["pyr +60 um", "pyr 0 um", "rad -120 um", "dg -400 um"]
+    return xr.DataArray(
+        rng.normal(0.0, 40.0, size=(200, 4)).astype(np.float32),
+        dims=("time", "channel"),
+        coords={
+            "time": np.arange(200) / 1250.0,
+            "channel": np.array(labels),
+            "depth": ("channel", np.array([-60.0, 0.0, 120.0, 400.0])),
+            "depth_rel_um": ("channel", np.array([60.0, 0.0, -120.0, -400.0])),
+            "contact_id": ("channel", np.arange(4)),
+        },
+        attrs={"fs": 1250.0, "units": "uV", "clock": "ecog"},
+        name="npix",
+    )
+
+
+def test_adapter_contract_tensors_roundtrip() -> None:
+    """Friction 1 (round 2): the pixecog loader-adapter contract shapes must
+    land through PairContext.add_tensor with geometry, labels, attrs and NaN
+    bad channels intact — no hand-built NetCDF."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+
+    ctx.add_tensor("ecog_grid", _adapter_grid_tensor())
+    ctx.add_tensor("npix", _adapter_npix_tensor())
+
+    grid_meta = client.get("/api/v1/tensors/ecog_grid").json()
+    assert set(grid_meta["attrs"]) >= {"fs", "units", "clock", "subject", "uv_per_count"}
+    assert grid_meta["attrs"]["units"] == "uV"
+    # Grid dims → the full grid view family, not a bare table.
+    assert "timeseries" in grid_meta["available_views"]
+    assert "spatial_map" in grid_meta["available_views"]
+
+    npix_meta = client.get("/api/v1/tensors/npix").json()
+    # `depth` coord on (time, channel) earns the depth view.
+    assert "depth_map" in npix_meta["available_views"]
+
+    # Slicing the NaN-bad-channel grid must work end-to-end (bad channel
+    # renders as a gap/masked cell, not an error).
+    body = {
+        "view_type": "timeseries",
+        "selection": {"time": 0.05, "freq": 0.0, "ap": 0, "ml": 0, "channel": None},
+        "time_range": [0.0, 0.1],
+        "max_points": 10_000,
+        "downsample": "none",
+    }
+    resp = client.post("/api/v1/tensors/ecog_grid/slice", json=body)
+    assert resp.status_code == 200, resp.text
+
+    # Native µV display on the NaN-carrying grid: the derived default offset
+    # must be nan-aware (finite, positive) despite the all-NaN channel.
+    from tensorscope.server.models import PairDisplayDTO, SelectionDTO, TensorSliceRequestDTO
+    from tensorscope.server.state import apply_slice_request
+
+    req = TensorSliceRequestDTO(
+        view_type="timeseries",
+        selection=SelectionDTO(time=0.05, freq=0.0, ap=0, ml=0),
+        time_range=(0.0, 0.1),
+        max_points=10_000,
+        downsample="none",
+    )
+    out = apply_slice_request(
+        _adapter_grid_tensor(),
+        req,
+        display=PairDisplayDTO(mode="native", offset=None, gain=1.0, center=False),
+    )
+    note = next(
+        (str(t) for t in out.attrs["display_transforms"] if str(t).startswith("native_offset")),
+        None,
+    )
+    assert note is not None
+    offset = float(note.split("offset=")[1].split(",")[0].rstrip(")"))
+    assert np.isfinite(offset) and offset > 0
+    # The bad channel stays NaN through the display transform.
+    assert np.isnan(np.asarray(out.sel(ML=2, AP=1).values, dtype=float)).all()
+
+
+def test_pair_ui_reports_slice_fidelity() -> None:
+    """Friction 6 (round 2): read_ui must report what the last time-windowed
+    slice actually served — effective fs, decimation vs native, units."""
+    da = _adapter_grid_tensor()  # fs=1250 attr, units=uV, 200 samples
+    client = TestClient(create_app(da, tensor_name="ecog_grid", pair_mode=True))
+
+    def slice_with(max_points: int, downsample: str) -> None:
+        body = {
+            "view_type": "timeseries",
+            "selection": {"time": 0.05, "freq": 0.0, "ap": 0, "ml": 0, "channel": None},
+            "time_range": [0.0, 0.16],  # 200 samples @ 1250 Hz
+            "max_points": max_points,
+            "downsample": downsample,
+        }
+        resp = client.post("/api/v1/tensors/ecog_grid/slice", json=body)
+        assert resp.status_code == 200, resp.text
+
+    # Full-rate serve → decimation ≈ 1.
+    slice_with(10_000, "none")
+    fid = client.get("/api/v1/pair/ui").json()["fidelity"]["ecog_grid"]
+    assert fid["view_type"] == "timeseries"
+    assert fid["units"] == "uV"
+    assert fid["native_fs"] == pytest.approx(1250.0)
+    assert fid["effective_fs"] == pytest.approx(1250.0, rel=0.02)
+    assert fid["decimation"] == pytest.approx(1.0, rel=0.02)
+    assert fid["display_mode"] == "zscore"
+
+    # Budget-capped serve → decimation reported > 1 (coarse display is
+    # VISIBLE in the read-back, not merely plausible on screen).
+    slice_with(40, "minmax")
+    fid = client.get("/api/v1/pair/ui").json()["fidelity"]["ecog_grid"]
+    assert fid["n_time"] <= 40
+    assert fid["decimation"] is not None and fid["decimation"] > 2.0
+    assert fid["downsample"] == "minmax"
+
+
+def test_add_track_and_sidebar_controls() -> None:
+    """Friction 2 (round 2): runtime track injection (hypnogram from the
+    agent) + agent-driven sidebar tab (event table on screen)."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+
+    codes = xr.DataArray(
+        np.array([0, 0, 1, 1, 2, 2, 1, 0], dtype=np.int64),
+        dims=("time",),
+        coords={"time": np.arange(8, dtype=float)},
+        attrs={"state_names": "WAKE,NREM,REM", "track_kind": "categorical"},
+        name="brainstate",
+    )
+    meta = ctx.add_track("brainstate", codes)
+    assert meta["kind"] == "categorical"
+    assert meta["state_names"] == ["WAKE", "NREM", "REM"]
+
+    # Listed as a track AND powering the back-compat brainstate API.
+    tracks = client.get("/api/v1/tracks").json()
+    assert any(t["name"] == "brainstate" for t in tracks)
+    bs_meta = client.get("/api/v1/brainstates").json()
+    assert bs_meta["available"] is True
+
+    # Scalar track rides the same door.
+    speed = xr.DataArray(
+        np.linspace(0, 1, 8, dtype=np.float64),
+        dims=("time",),
+        coords={"time": np.arange(8, dtype=float)},
+        attrs={"track_kind": "scalar", "units": "cm/s"},
+        name="speed",
+    )
+    assert ctx.add_track("speed", speed)["kind"] == "scalar"
+
+    # Validation: a categorical track without state_names is a 400.
+    bad = codes.copy()
+    bad.attrs = {"track_kind": "categorical"}
+    resp = client.post(
+        "/api/v1/tracks",
+        json={"name": "bad", "payload": dataarray_to_payload(bad)},
+    )
+    assert resp.status_code == 400
+
+    # Sidebar: agent points the user at the event table.
+    ui = ctx.set_sidebar("events")
+    assert ui["sidebar_tab"] == "events"
+    assert client.get("/api/v1/pair/ui").json()["sidebar_tab"] == "events"
+    # Unknown tab → 422 (Literal-validated).
+    assert client.put("/api/v1/pair/sidebar", json={"tab": "nope"}).status_code == 422
+
+
+def test_event_step_attribute_and_state_filter() -> None:
+    """Friction 3 (round 2): next/prev_event honour a pandas-query `where`
+    and a brainstate `state` filter, with n_matching reported."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+
+    df = pd.DataFrame({
+        "event_id": ["a", "b", "c", "d"],
+        "t": [0.10, 0.30, 0.50, 0.70],
+        "dg_over_ca1": [1.0, 3.0, 1.5, 0.5],
+        "above_h": [True, True, False, True],
+    })
+    ctx.add_events("ripples", df)
+
+    # where: attribute expression — only a (0.10) and d (0.70) match.
+    r = ctx.next_event("ripples", where="dg_over_ca1 < 2 & above_h")
+    assert r["stepped"] is True and r["event_id"] == "a"
+    assert r["n_events"] == 4 and r["n_matching"] == 2
+    r = ctx.next_event("ripples", where="dg_over_ca1 < 2 & above_h")
+    assert r["event_id"] == "d"
+    # Past the last match: stepped=False unless wrap.
+    r = ctx.next_event("ripples", where="dg_over_ca1 < 2 & above_h")
+    assert r["stepped"] is False and r["n_matching"] == 2
+    r = ctx.next_event("ripples", where="dg_over_ca1 < 2 & above_h", wrap=True)
+    assert r["stepped"] is True and r["event_id"] == "a"
+
+    # Bad expression → 400 naming the problem, state untouched.
+    resp = client.post(
+        "/api/v1/pair/event_step",
+        json={"stream": "ripples", "where": "no_such_col > 1"},
+    )
+    assert resp.status_code == 400
+
+    # state filter needs a brainstate track...
+    resp = client.post(
+        "/api/v1/pair/event_step",
+        json={"stream": "ripples", "state": "NREM"},
+    )
+    assert resp.status_code == 400
+
+    # ...and with one registered keeps only events inside that state.
+    codes = xr.DataArray(
+        np.array([0, 0, 1, 1, 0, 0, 0, 0], dtype=np.int64),  # NREM = [0.2, 0.4)
+        dims=("time",),
+        coords={"time": np.arange(8) / 10.0},
+        attrs={"state_names": "WAKE,NREM", "track_kind": "categorical"},
+        name="brainstate",
+    )
+    ctx.add_track("brainstate", codes)
+    ctx.set_window(0.2)  # recenter far left so next starts from early cursor
+    client.put("/api/v1/selection", json={"time": 0.0, "freq": 0.0, "ap": 0, "ml": 0})
+    r = ctx.next_event("ripples", state="NREM")
+    assert r["stepped"] is True and r["event_id"] == "b"  # t=0.30 in NREM
+    assert r["n_matching"] == 1 and r["state"] == "NREM"
+    # Combined where+state that excludes everything.
+    r = ctx.next_event("ripples", where="dg_over_ca1 < 2", state="NREM", wrap=True)
+    assert r["stepped"] is False and r["n_matching"] == 0
+
+
+def test_pair_screenshot(tmp_path) -> None:
+    """Friction 5 (round 2): ctx.screenshot writes a PNG via headless chromium."""
+    from tensorscope.pairing.client import _find_chromium
+
+    ctx = PairContext(client=TestClient(create_app(_channel_tensor(), pair_mode=True)))
+    # Needs a target: no url anywhere → a clear ValueError, not a crash.
+    with pytest.raises(ValueError, match="ui_url"):
+        ctx.screenshot(str(tmp_path / "x.png"))
+
+    if _find_chromium() is None:
+        pytest.skip("no chromium available on this host")
+    out = ctx.screenshot(
+        str(tmp_path / "shot.png"),
+        url="data:text/html,<h1>tensorscope pair</h1>",
+        wait_ms=1200,
+        width=480,
+        height=320,
+    )
+    p = tmp_path / "shot.png"
+    assert p.is_file() and p.stat().st_size > 500
+    assert out["bytes"] == p.stat().st_size
+
+
+def test_pair_layout_control() -> None:
+    """Friction 4 (round 2): agent sets the grid preset + per-slot tensor
+    routing (probe_lanes multi-probe layout)."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    ctx.add_tensor("npix", _adapter_npix_tensor())
+
+    ui = ctx.set_layout(
+        grid_layout="probe_lanes",
+        panel_tensors={"timeseries": "signal", "depth_map": "npix", "timeseries_npx": "npix"},
+    )
+    assert ui["grid_layout"] == "probe_lanes"
+    assert ui["panel_tensors"]["depth_map"] == "npix"
+
+    # Routing survives in the snapshot; {} clears it, None leaves it alone.
+    ui = ctx.set_layout(grid_layout=None, panel_tensors=None)
+    assert ui["panel_tensors"]["timeseries"] == "signal"
+    ui = ctx.set_layout(panel_tensors={})
+    assert ui["panel_tensors"] == {}
+    assert ui["grid_layout"] == "probe_lanes"
+
+    # Unknown tensor → 400 naming the slot; unknown preset → 422.
+    resp = client.put(
+        "/api/v1/pair/layout",
+        json={"panel_tensors": {"depth_map": "nope"}},
+    )
+    assert resp.status_code == 400
+    assert "depth_map" in resp.json()["message"]
+    resp = client.put("/api/v1/pair/layout", json={"grid_layout": "bogus"})
+    assert resp.status_code == 422

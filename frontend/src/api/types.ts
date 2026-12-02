@@ -61,6 +61,14 @@ export type PairUiDTO = {
   event_streams?: string[] | null;
   /** Per-tensor display params (mode/offset/gain/center). */
   display: Record<string, { mode: string; offset: number | null; gain: number; center: boolean }>;
+  /** Per-tensor fidelity of the last served time-windowed slice. */
+  fidelity?: Record<string, Record<string, unknown>>;
+  /** Agent-chosen sidebar tab, or null/absent = untouched. */
+  sidebar_tab?: string | null;
+  /** Agent-chosen grid preset (friction 4), or null = untouched. */
+  grid_layout?: string | null;
+  /** Agent-chosen per-slot tensor routing (slot id → tensor name). */
+  panel_tensors?: Record<string, string>;
 };
 
 export type EventStyleDTO = {

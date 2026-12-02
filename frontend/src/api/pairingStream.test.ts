@@ -3,6 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { applyPairUiDiff, handlePairingMessage } from "./pairingStream";
 import { useSelectionStore } from "../store/selectionStore";
 import { useAppStore } from "../store/appStore";
+import { useLayoutStore } from "../store/layoutStore";
 import type { PairUiDTO } from "./types";
 
 beforeEach(() => {
@@ -219,5 +220,68 @@ describe("applyPairUiDiff (poll fallback)", () => {
     });
     applyPairUiDiff(ui, prev, qc);
     expect(spy).toHaveBeenCalledWith({ queryKey: ["slice-v2"] });
+  });
+
+  it("applies agent sidebar tab + grid layout + panel routing (round 2)", () => {
+    useLayoutStore.setState({ activeSidebarTab: "explore", sidebarCollapsed: true });
+    useAppStore.setState({ gridLayout: "default", panelTensorOverrides: {} });
+    const ui = baseUi({
+      sidebar_tab: "events",
+      grid_layout: "probe_lanes",
+      panel_tensors: { depth_map: "npix", timeseries_npx: "npix" },
+    });
+    applyPairUiDiff(ui, null, freshClient());
+    expect(useLayoutStore.getState().activeSidebarTab).toBe("events");
+    expect(useLayoutStore.getState().sidebarCollapsed).toBe(false);
+    expect(useAppStore.getState().gridLayout).toBe("probe_lanes");
+    // setGridLayout seeds probe-lane defaults; the agent routing lands on top.
+    expect(useAppStore.getState().panelTensorOverrides["depth_map"]).toBe("npix");
+    expect(useAppStore.getState().panelTensorOverrides["timeseries_npx"]).toBe("npix");
+  });
+
+  it("ignores an unknown sidebar tab / grid layout instead of crashing", () => {
+    useLayoutStore.setState({ activeSidebarTab: "explore", sidebarCollapsed: false });
+    useAppStore.setState({ gridLayout: "default" });
+    const ui = baseUi({ sidebar_tab: "bogus", grid_layout: "nope" });
+    applyPairUiDiff(ui, null, freshClient());
+    expect(useLayoutStore.getState().activeSidebarTab).toBe("explore");
+    expect(useAppStore.getState().gridLayout).toBe("default");
+  });
+});
+
+describe("handlePairingMessage — round-2 events", () => {
+  it("tracks_changed invalidates the track + brainstate queries", () => {
+    const qc = freshClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    handlePairingMessage(
+      JSON.stringify({ type: "tracks_changed", payload: { name: "brainstate", kind: "categorical" } }),
+      qc,
+    );
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["tracks"] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["brainstate-meta"] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["brainstate-intervals"] });
+  });
+
+  it("sidebar_changed selects the tab and un-collapses the sidebar", () => {
+    useLayoutStore.setState({ activeSidebarTab: "explore", sidebarCollapsed: true });
+    handlePairingMessage(
+      JSON.stringify({ type: "sidebar_changed", payload: { tab: "events" } }),
+      freshClient(),
+    );
+    expect(useLayoutStore.getState().activeSidebarTab).toBe("events");
+    expect(useLayoutStore.getState().sidebarCollapsed).toBe(false);
+  });
+
+  it("layout_changed applies the preset then the routing", () => {
+    useAppStore.setState({ gridLayout: "default", panelTensorOverrides: {} });
+    handlePairingMessage(
+      JSON.stringify({
+        type: "layout_changed",
+        payload: { grid_layout: "probe_lanes", panel_tensors: { depth_map: "npix" } },
+      }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().gridLayout).toBe("probe_lanes");
+    expect(useAppStore.getState().panelTensorOverrides["depth_map"]).toBe("npix");
   });
 });

@@ -21,6 +21,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useSelectionStore } from "../store/selectionStore";
 import { useAppStore } from "../store/appStore";
 import { useEventStreamsStore } from "../store/eventStreamsStore";
+import { useLayoutStore } from "../store/layoutStore";
 import type { PairUiDTO, SelectionDTO } from "./types";
 
 type ViewportPayload = {
@@ -36,7 +37,13 @@ type StreamMessage =
   | { type: "views_changed"; payload: { views: string[] | null } }
   | { type: "event_streams_changed"; payload: { streams: string[] | null } }
   | { type: "display_changed"; payload: { tensor: string; params: Record<string, unknown> } }
-  | { type: "active_tensor_changed"; payload: { name: string } };
+  | { type: "active_tensor_changed"; payload: { name: string } }
+  | { type: "tracks_changed"; payload: { name: string; kind: string } }
+  | { type: "sidebar_changed"; payload: { tab: string } }
+  | {
+      type: "layout_changed";
+      payload: { grid_layout: string | null; panel_tensors: Record<string, string> };
+    };
 
 export interface PairingStreamOptions {
   /** Override constructor — useful for tests. Defaults to global EventSource. */
@@ -189,6 +196,47 @@ export function usePairingStream(
   }, [options.fetchFn]);
 }
 
+const SIDEBAR_TABS = ["explore", "graph", "tensors", "events", "pipeline"] as const;
+
+/** Apply an agent-chosen sidebar tab: select it and un-collapse the sidebar
+ *  so the panel (e.g. the event table) is actually on screen. */
+function applyServerSidebarTab(tab: string): void {
+  if (!(SIDEBAR_TABS as readonly string[]).includes(tab)) return;
+  // Direct setState, not setActiveSidebarTab: the store action TOGGLES the
+  // collapse when the tab is already active, which would flap on a repeated
+  // (idempotent) server application. The agent's intent is always "this tab,
+  // visible".
+  useLayoutStore.setState({
+    activeSidebarTab: tab as (typeof SIDEBAR_TABS)[number],
+    sidebarCollapsed: false,
+    activePreset: null,
+  });
+}
+
+const GRID_LAYOUT_IDS = ["default", "signal_space", "spectral", "events", "probe_lanes"] as const;
+
+/** Apply an agent-chosen grid preset + per-slot tensor routing (friction 4).
+ *  setGridLayout resets the overrides, so the routing is applied after it. */
+function applyServerLayout(
+  gridLayout: string | null | undefined,
+  panelTensors: Record<string, string> | null | undefined,
+): void {
+  const app = useAppStore.getState();
+  if (
+    gridLayout &&
+    (GRID_LAYOUT_IDS as readonly string[]).includes(gridLayout) &&
+    app.gridLayout !== gridLayout
+  ) {
+    app.setGridLayout(gridLayout as (typeof GRID_LAYOUT_IDS)[number]);
+  }
+  if (panelTensors && Object.keys(panelTensors).length > 0) {
+    const setPanel = useAppStore.getState().setPanelTensor;
+    for (const [slot, tensor] of Object.entries(panelTensors)) {
+      setPanel(slot, tensor);
+    }
+  }
+}
+
 /**
  * Apply a /pair/ui snapshot, diffed against the previously applied one.
  * `prev === null` is the boot application: viewport + UI controls are taken
@@ -224,6 +272,11 @@ export function applyPairUiDiff(
   if (changed("active_tensor") && ui.active_tensor) {
     applyServerActiveTensor(ui.active_tensor);
   }
+  // Layout before channels/views: setGridLayout resets activeViews and the
+  // per-slot routing, so the later fields must land on top of it.
+  if (changed("grid_layout") || changed("panel_tensors")) {
+    applyServerLayout(ui.grid_layout, ui.panel_tensors);
+  }
   if (changed("visible_channels")) {
     useAppStore.getState().setPairChannels(ui.visible_channels ?? null);
   }
@@ -236,6 +289,9 @@ export function applyPairUiDiff(
   }
   if (prev !== null && changed("display")) {
     invalidateSlices(queryClient);
+  }
+  if (changed("sidebar_tab") && ui.sidebar_tab) {
+    applyServerSidebarTab(ui.sidebar_tab);
   }
   if (prev !== null && ui.rev !== prev.rev) {
     // Something else may have changed too (tensor/event injections bump the
@@ -295,6 +351,19 @@ export function handlePairingMessage(raw: string, queryClient: QueryClient): voi
       break;
     case "active_tensor_changed":
       if (msg.payload?.name) applyServerActiveTensor(msg.payload.name);
+      break;
+    case "tracks_changed":
+      // A runtime track landed (e.g. an agent-fed brainstate). The hypnogram
+      // strip + overlays read these query keys.
+      queryClient.invalidateQueries({ queryKey: ["tracks"] });
+      queryClient.invalidateQueries({ queryKey: ["brainstate-meta"] });
+      queryClient.invalidateQueries({ queryKey: ["brainstate-intervals"] });
+      break;
+    case "sidebar_changed":
+      if (msg.payload?.tab) applyServerSidebarTab(msg.payload.tab);
+      break;
+    case "layout_changed":
+      applyServerLayout(msg.payload?.grid_layout, msg.payload?.panel_tensors);
       break;
   }
 }

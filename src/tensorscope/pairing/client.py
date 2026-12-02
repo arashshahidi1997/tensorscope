@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import glob
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -27,6 +33,7 @@ class PairContext:
         *,
         timeout: float = 30.0,
         client: httpx.Client | None = None,
+        ui_url: str | None = None,
     ):
         if client is not None:
             self._client = client
@@ -34,6 +41,9 @@ class PairContext:
         else:
             self._client = httpx.Client(base_url=host.rstrip("/"), timeout=timeout)
             self._owns_client = True
+        # The browser UI (vite dev server) usually lives on a DIFFERENT port
+        # than the API `host` — remember it so screenshot() needs no url arg.
+        self.ui_url = ui_url
 
     def close(self) -> None:
         if self._owns_client:
@@ -99,6 +109,118 @@ class PairContext:
         resp = self._client.post("/api/v1/tensors", json=body)
         resp.raise_for_status()
         return resp.json()
+
+    def add_track(self, name: str, data: "xr.DataArray") -> dict[str, Any]:
+        """Register a context track (1-D ``(time,)``): categorical (integer
+        codes + ``state_names`` attr — e.g. a brainstate/sleep-stage band) or
+        scalar (e.g. speed). A categorical track named ``"brainstate"`` also
+        powers the hypnogram strip and brainstate overlays."""
+        body = {"name": name, "payload": dataarray_to_payload(data)}
+        resp = self._client.post("/api/v1/tracks", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_layout(
+        self,
+        *,
+        grid_layout: str | None = None,
+        panel_tensors: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Set the view-grid preset and/or per-panel tensor routing.
+
+        ``grid_layout``: "default", "signal_space", "spectral", "events" or
+        "probe_lanes" (ECoG + Neuropixels lanes on a shared time axis).
+        ``panel_tensors`` maps slot ids to tensor names, e.g.
+        ``{"timeseries": "ecog_grid", "depth_map": "npix",
+        "timeseries_npx": "npix", "spectrogram_npx": "npix"}``.
+        ``{}`` clears the routing; ``None`` leaves it untouched.
+        """
+        resp = self._client.put(
+            "/api/v1/pair/layout",
+            json={"grid_layout": grid_layout, "panel_tensors": panel_tensors},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_sidebar(self, tab: str) -> dict[str, Any]:
+        """Point the user's sidebar at a tab: "explore", "graph", "tensors",
+        "events" (the event table) or "pipeline"."""
+        resp = self._client.put("/api/v1/pair/sidebar", json={"tab": tab})
+        resp.raise_for_status()
+        return resp.json()
+
+    def screenshot(
+        self,
+        path: str,
+        *,
+        url: str | None = None,
+        width: int = 1600,
+        height: int = 900,
+        wait_ms: int = 8000,
+        executable: str | None = None,
+    ) -> dict[str, Any]:
+        """Save a PNG of the live UI (round-2 friction 5) — no playwright needed.
+
+        Drives the Chromium that playwright already cached (or any
+        chrome/chromium on PATH) in one-shot headless screenshot mode.
+        ``wait_ms`` is a VIRTUAL time budget: the page timers and fetches are
+        fast-forwarded through that much page time before the capture, which
+        lets slice fetches land and canvases paint.
+
+        ``url`` defaults to ``self.ui_url`` (pass ``ui_url=...`` at
+        construction — the vite port, e.g. ``http://localhost:8702``, NOT the
+        API port). Override the browser binary with ``executable=`` or the
+        ``TENSORSCOPE_CHROMIUM`` env var.
+        """
+        target = url or self.ui_url
+        if not target:
+            raise ValueError(
+                "no url: pass screenshot(url=...) or PairContext(ui_url=...) "
+                "(the vite UI port, not the API port)"
+            )
+        exe = executable or os.environ.get("TENSORSCOPE_CHROMIUM") or _find_chromium()
+        if exe is None:
+            raise RuntimeError(
+                "no chromium found: set $TENSORSCOPE_CHROMIUM, pass executable=..., "
+                "or install one (a playwright browser cache under "
+                "~/.cache/ms-playwright works)"
+            )
+        out = Path(path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # A private profile dir per shot: the default profile's singleton
+        # lock makes one-shot headless writes silently no-op when any other
+        # chromium (or a stale lock) holds it.
+        profile = tempfile.mkdtemp(prefix="tscope-shot-")
+        cmd = [
+            str(exe),
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--hide-scrollbars",
+            f"--user-data-dir={profile}",
+            f"--window-size={int(width)},{int(height)}",
+            f"--virtual-time-budget={int(wait_ms)}",
+            f"--screenshot={out}",
+            str(target),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=wait_ms / 1000.0 + 60.0
+            )
+        finally:
+            shutil.rmtree(profile, ignore_errors=True)
+        if proc.returncode != 0 or not out.is_file():
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            raise RuntimeError(
+                f"screenshot failed (exit {proc.returncode}): {' | '.join(tail)}"
+            )
+        return {
+            "path": str(out),
+            "url": str(target),
+            "width": int(width),
+            "height": int(height),
+            "bytes": out.stat().st_size,
+        }
 
     def add_events(
         self,
@@ -296,33 +418,91 @@ class PairContext:
         return resp.json()
 
     def next_event(
-        self, stream: str, *, window_s: float | None = None, wrap: bool = False
+        self,
+        stream: str,
+        *,
+        window_s: float | None = None,
+        wrap: bool = False,
+        where: str | None = None,
+        state: str | None = None,
     ) -> dict[str, Any]:
         """Step the cursor to the next event of ``stream`` and follow with the viewport.
 
-        Returns ``{stepped, event_id, time, n_events, selection, viewport}``.
-        With no later event, ``stepped`` is False and the view is untouched —
-        unless ``wrap=True``, which jumps to the stream's first event.
+        Returns ``{stepped, event_id, time, n_events, n_matching, selection,
+        viewport}``. With no later (matching) event, ``stepped`` is False and
+        the view is untouched — unless ``wrap=True``, which jumps to the first
+        matching event.
+
+        ``where`` filters by attributes — a pandas ``DataFrame.query``
+        expression over the stream's columns, e.g.
+        ``"dg_over_ca1 < 2 & above_h & -90 <= phase <= 0"`` (pandas ``in`` is
+        membership, not a range — use chained comparison). ``state`` keeps
+        only events inside that brainstate's intervals (needs a
+        ``brainstate`` track), e.g. ``state="NREM"``.
         """
-        return self._event_step(stream, "next", window_s, wrap)
+        return self._event_step(stream, "next", window_s, wrap, where, state)
 
     def prev_event(
-        self, stream: str, *, window_s: float | None = None, wrap: bool = False
+        self,
+        stream: str,
+        *,
+        window_s: float | None = None,
+        wrap: bool = False,
+        where: str | None = None,
+        state: str | None = None,
     ) -> dict[str, Any]:
-        """Step the cursor to the previous event of ``stream`` (wrap → last event)."""
-        return self._event_step(stream, "prev", window_s, wrap)
+        """Step the cursor to the previous matching event of ``stream``
+        (wrap → last match). Same ``where``/``state`` filter as next_event."""
+        return self._event_step(stream, "prev", window_s, wrap, where, state)
 
     def _event_step(
-        self, stream: str, direction: str, window_s: float | None, wrap: bool = False
+        self,
+        stream: str,
+        direction: str,
+        window_s: float | None,
+        wrap: bool = False,
+        where: str | None = None,
+        state: str | None = None,
     ) -> dict[str, Any]:
         resp = self._client.post(
             "/api/v1/pair/event_step",
-            json={"stream": stream, "direction": direction, "window_s": window_s, "wrap": wrap},
+            json={
+                "stream": stream,
+                "direction": direction,
+                "window_s": window_s,
+                "wrap": wrap,
+                "where": where,
+                "state": state,
+            },
         )
         resp.raise_for_status()
         return resp.json()
 
 
-def get_context(host: str = DEFAULT_HOST, *, timeout: float = 30.0) -> PairContext:
+def _find_chromium() -> str | None:
+    """Locate a usable chromium: the playwright cache first (newest build),
+    then common PATH names."""
+    cache = Path.home() / ".cache" / "ms-playwright"
+    # Prefer the headless shell: the one-shot --screenshot mode is reliable
+    # there, while the full chromium build intermittently hangs or skips the
+    # write under a fresh --user-data-dir on this class of host.
+    patterns = (
+        str(cache / "chromium_headless_shell-*" / "chrome-headless-shell-linux*" / "chrome-headless-shell"),
+        str(cache / "chromium-*" / "chrome-linux*" / "chrome"),
+    )
+    for pattern in patterns:
+        for c in sorted(glob.glob(pattern), reverse=True):
+            if os.access(c, os.X_OK):
+                return c
+    for name in ("chromium", "chromium-browser", "google-chrome", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def get_context(
+    host: str = DEFAULT_HOST, *, timeout: float = 30.0, ui_url: str | None = None
+) -> PairContext:
     """Open a paired session against a running ``tensorscope serve --pair``."""
-    return PairContext(host, timeout=timeout)
+    return PairContext(host, timeout=timeout, ui_url=ui_url)

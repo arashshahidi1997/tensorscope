@@ -24,11 +24,16 @@ from tensorscope.server.models import (
     PairEventStepDTO,
     PairEventStepResultDTO,
     PairEventStreamsDTO,
+    PairLayoutDTO,
+    PairSidebarDTO,
     PairUiDTO,
     PairViewsDTO,
     SelectionDTO,
     ViewportDTO,
 )
+import numpy as np
+import pandas as pd
+
 from tensorscope.server.routers.deps import SessionState, SessionStateDep
 
 router = APIRouter(prefix="/pair", tags=["pair"])
@@ -55,6 +60,22 @@ def put_channels(body: PairChannelsDTO, session: SessionState = SessionStateDep)
 def put_views(body: PairViewsDTO, session: SessionState = SessionStateDep) -> PairUiDTO:
     _, state = session
     state.set_active_views(body.views)
+    return state.pair_ui_dto()
+
+
+@router.put("/layout", response_model=PairUiDTO, responses={400: {"model": ApiErrorDTO}})
+def put_layout(body: PairLayoutDTO, session: SessionState = SessionStateDep) -> PairUiDTO:
+    """Set the grid preset and/or per-slot tensor routing (multi-probe lanes)."""
+    _, state = session
+    state.set_pair_layout(body.grid_layout, body.panel_tensors)
+    return state.pair_ui_dto()
+
+
+@router.put("/sidebar", response_model=PairUiDTO, responses={400: {"model": ApiErrorDTO}})
+def put_sidebar(body: PairSidebarDTO, session: SessionState = SessionStateDep) -> PairUiDTO:
+    """Point the user's sidebar at a tab (e.g. ``events`` for the event table)."""
+    _, state = session
+    state.set_sidebar_tab(body.tab)
     return state.pair_ui_dto()
 
 
@@ -96,6 +117,42 @@ def put_display(
     return state.set_display_params(tensor, body)  # KeyError → 404
 
 
+def _filter_event_df(
+    server_state, df: "pd.DataFrame", time_col: str, where: str | None, state_name: str | None
+) -> "pd.DataFrame":
+    """Apply the event_step attribute filter (round-2 friction 3).
+
+    ``where`` is a pandas ``DataFrame.query`` expression over the stream's
+    columns; ``state_name`` keeps events whose time falls in that brainstate
+    (code = index into the track's ``state_names``). ValueError → 400 with
+    the reason, so a typo'd column or state is debuggable from the client.
+    """
+    if where:
+        try:
+            df = df.query(where)
+        except Exception as exc:
+            raise ValueError(f"bad where expression {where!r}: {exc}") from None
+    if state_name:
+        bs = server_state.brainstates
+        if bs is None:
+            raise ValueError(
+                "no brainstate track registered — add_track('brainstate', …) first"
+            )
+        names = [n.strip() for n in str(bs.attrs.get("state_names", "")).split(",") if n.strip()]
+        if state_name not in names:
+            raise ValueError(f"unknown state {state_name!r}; states: {names}")
+        code = names.index(state_name)
+        tvals = np.asarray(bs.coords["time"].values, dtype=float)
+        codes = np.asarray(bs.values, dtype=int)
+        if tvals.size == 0:
+            return df.iloc[0:0]
+        ev_t = np.asarray(df[time_col].values, dtype=float)
+        idx = np.clip(np.searchsorted(tvals, ev_t, side="right") - 1, 0, tvals.size - 1)
+        df = df[codes[idx] == code]
+    return df
+
+
+
 @router.post(
     "/event_step",
     response_model=PairEventStepResultDTO,
@@ -115,21 +172,28 @@ def post_event_step(
         raise KeyError(f"unknown event stream: {body.stream!r}")  # → 404
 
     current_t = float(state.app_state.selection.time)
-    row = (
-        stream.get_next_event(current_t)
-        if body.direction == "next"
-        else stream.get_prev_event(current_t)
-    )
-    if row is None and body.wrap and len(stream) > 0:
+    df = _filter_event_df(state, stream.df, stream.time_col, body.where, body.state)
+    n_matching = int(len(df))
+    row = None
+    if body.direction == "next":
+        nxt = df[df[stream.time_col] > current_t]
+        row = nxt.iloc[0] if len(nxt) else None
+    else:
+        prv = df[df[stream.time_col] < current_t]
+        row = prv.iloc[-1] if len(prv) else None
+    if row is None and body.wrap and n_matching > 0:
         # Wrap to the other end instead of a no-op (D4R friction C).
-        row = stream.df.iloc[0] if body.direction == "next" else stream.df.iloc[-1]
+        row = df.iloc[0] if body.direction == "next" else df.iloc[-1]
     if row is None:
-        # No event in that direction: stepped=False, state untouched — the
-        # caller should branch on `stepped`, not on an exception.
+        # No (matching) event in that direction: stepped=False, state
+        # untouched — the caller should branch on `stepped`, not exceptions.
         return PairEventStepResultDTO(
             stream=stream.name,
             stepped=False,
             n_events=len(stream),
+            n_matching=n_matching,
+            where=body.where,
+            state=body.state,
             selection=SelectionDTO.from_selection(state.app_state.selection),
             viewport=ViewportDTO.from_viewport(state.app_state.viewport),
         )
@@ -158,6 +222,9 @@ def post_event_step(
         time=t,
         stepped=True,
         n_events=len(stream),
+        n_matching=n_matching,
+        where=body.where,
+        state=body.state,
         selection=updated,
         viewport=viewport,
     )
