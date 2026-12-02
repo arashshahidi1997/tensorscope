@@ -1023,6 +1023,10 @@ class PairLayoutDTO(BaseModel):
         Literal["default", "signal_space", "spectral", "events", "probe_lanes"] | None
     ) = None
     panel_tensors: dict[str, str] | None = None
+    # Per-row height weights (row id → flex-grow weight, round 5 (c)); e.g.
+    # {"cortex": 2, "hippocampus": 3} in probe_lanes. None leaves them; {}
+    # resets to equal heights.
+    row_weights: dict[str, float] | None = None
 
 
 class PairTimeOffsetDTO(BaseModel):
@@ -1037,6 +1041,26 @@ class PairTimeOffsetDTO(BaseModel):
     """
 
     offset_s: float = 0.0
+
+
+class PairBandDTO(BaseModel):
+    """PUT /pair/band — the timeseries band-filter overlay (round 5 (b)).
+
+    ``lo_hz``/``hi_hz`` set a custom band (e.g. 0.5–4 for slow waves,
+    120–250 for ripples); both ``None`` turns the overlay off. Applies to
+    the timeseries panels globally (per-row subsets are future work).
+    """
+
+    lo_hz: float | None = Field(default=None, gt=0.0)
+    hi_hz: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _both_or_neither(self) -> "PairBandDTO":
+        if (self.lo_hz is None) != (self.hi_hz is None):
+            raise ValueError("set both lo_hz and hi_hz, or neither (off)")
+        if self.lo_hz is not None and self.hi_hz is not None and self.hi_hz <= self.lo_hz:
+            raise ValueError("hi_hz must exceed lo_hz")
+        return self
 
 
 class PairSidebarDTO(BaseModel):
@@ -1075,3 +1099,7 @@ class PairUiDTO(BaseModel):
     available_views: list[str] | None = None
     # Per-tensor view-time offsets (round 4 #1 — event-aligned day lanes).
     time_offsets: dict[str, float] = Field(default_factory=dict)
+    # Band-filter overlay [lo_hz, hi_hz], or None = off (round 5 (b)).
+    band: tuple[float, float] | None = None
+    # Per-row height weights (round 5 (c)).
+    row_weights: dict[str, float] = Field(default_factory=dict)

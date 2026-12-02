@@ -1144,3 +1144,53 @@ def test_channel_scale_excludes_dead_channels_from_offset_default() -> None:
     _, used = native_offset(da, offset=None, gain=1.0, scale_hint=scale)
     assert used == pytest.approx(2.0 * float(np.nanmedian(good_scales)), rel=1e-6)
     assert used > 100  # the old placeholder bias gave ~2×median(…,1,1,1,1,…)
+
+
+def test_pair_band_and_row_weights() -> None:
+    """Round 5 (b)+(c): band overlay + per-row height weights via the pair API."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+
+    ui = ctx.set_band(120.0, 250.0)
+    assert ui["band"] == [120.0, 250.0]
+    ui = ctx.set_band()  # no args = off
+    assert ui["band"] is None
+    # Half-specified or inverted bands are 422s.
+    assert client.put("/api/v1/pair/band", json={"lo_hz": 5.0}).status_code == 422
+    assert client.put(
+        "/api/v1/pair/band", json={"lo_hz": 10.0, "hi_hz": 4.0}
+    ).status_code == 422
+
+    ui = ctx.set_layout(row_weights={"cortex": 1.0, "hippocampus": 3.0})
+    assert ui["row_weights"] == {"cortex": 1.0, "hippocampus": 3.0}
+    ui = ctx.set_layout(row_weights={})  # reset to equal heights
+    assert ui["row_weights"] == {}
+
+
+def test_display_offset_attr_overrides_native_default() -> None:
+    """Round 5 #5: attrs['display_offset'] pins the native stacking offset —
+    the adapter knows review-window amplitudes better than the recording-wide
+    robust scale on slow-wave-dominated ECoG."""
+    from tensorscope.server.models import PairDisplayDTO, SelectionDTO, TensorSliceRequestDTO
+    from tensorscope.server.state import apply_slice_request
+
+    da = _channel_tensor()
+    da.attrs["display_offset"] = 250.0
+    req = TensorSliceRequestDTO(
+        view_type="timeseries",
+        selection=SelectionDTO(time=0.0, freq=0.0, ap=0, ml=0),
+        time_range=(0.0, 0.5),
+        max_points=10_000,
+        downsample="none",
+    )
+    out = apply_slice_request(
+        da, req, display=PairDisplayDTO(mode="native", offset=None, gain=1.0, center=False)
+    )
+    note = next(str(t) for t in out.attrs["display_transforms"] if str(t).startswith("native_offset"))
+    assert float(note.split("offset=")[1].split(",")[0].rstrip(")")) == pytest.approx(250.0)
+    # An explicit request offset still wins over the attr.
+    out = apply_slice_request(
+        da, req, display=PairDisplayDTO(mode="native", offset=90.0, gain=1.0, center=False)
+    )
+    note = next(str(t) for t in out.attrs["display_transforms"] if str(t).startswith("native_offset"))
+    assert float(note.split("offset=")[1].split(",")[0].rstrip(")")) == pytest.approx(90.0)

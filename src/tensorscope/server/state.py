@@ -172,6 +172,9 @@ class ServerState:
     # read T at [t0+offset, t1+offset] and return time coords shifted back,
     # so another session's tensor can ride the shared axis event-aligned.
     time_offsets: dict[str, float] = field(default_factory=dict)
+    # Band-filter overlay (round 5 (b)) + per-row height weights (round 5 (c)).
+    band: tuple[float, float] | None = None
+    row_weights: dict[str, float] = field(default_factory=dict)
     # Agent-chosen grid preset + per-slot tensor routing (friction 4:
     # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
     grid_layout: str | None = None
@@ -273,6 +276,8 @@ class ServerState:
             panel_tensors=dict(self.panel_tensors),
             available_views=avail,
             time_offsets=dict(self.time_offsets),
+            band=self.band,
+            row_weights=dict(self.row_weights),
         )
 
     def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
@@ -329,7 +334,10 @@ class ServerState:
         return name
 
     def set_pair_layout(
-        self, grid_layout: str | None, panel_tensors: dict[str, str] | None
+        self,
+        grid_layout: str | None,
+        panel_tensors: dict[str, str] | None,
+        row_weights: dict[str, float] | None = None,
     ) -> None:
         """Set the grid preset and/or per-slot tensor routing (friction 4).
 
@@ -347,10 +355,24 @@ class ServerState:
             self.panel_tensors = dict(panel_tensors)
         if grid_layout is not None:
             self.grid_layout = str(grid_layout)
+        if row_weights is not None:
+            self.row_weights = {
+                str(k): float(v) for k, v in row_weights.items() if float(v) > 0
+            }
         self.publish(
             "layout_changed",
-            {"grid_layout": self.grid_layout, "panel_tensors": dict(self.panel_tensors)},
+            {
+                "grid_layout": self.grid_layout,
+                "panel_tensors": dict(self.panel_tensors),
+                "row_weights": dict(self.row_weights),
+            },
         )
+
+    def set_band(self, lo_hz: float | None, hi_hz: float | None) -> tuple[float, float] | None:
+        """Set (both None clears) the timeseries band-filter overlay."""
+        self.band = (float(lo_hz), float(hi_hz)) if lo_hz is not None and hi_hz is not None else None
+        self.publish("band_changed", {"band": list(self.band) if self.band else None})
+        return self.band
 
     def set_time_offset(self, tensor: str, offset_s: float) -> float:
         """Set (or clear, with 0) a tensor's view-time offset (round 4 #1)."""
@@ -2408,6 +2430,19 @@ def native_offset(
     if not (spatial or channel_like):
         return out, 0.0
 
+    if offset is None:
+        # Dataset-declared taste wins (round 5 #5): an adapter that knows its
+        # signal can pin the stacking with attrs["display_offset"] (data
+        # units) instead of relying on the whole-recording robust scale —
+        # review windows of slow-wave-dominated ECoG read far quieter than
+        # the recording-wide IQR suggests.
+        attr_off = data.attrs.get("display_offset")
+        try:
+            attr_off = float(attr_off) if attr_off is not None else None
+        except (TypeError, ValueError):
+            attr_off = None
+        if attr_off is not None and attr_off > 0:
+            offset = attr_off * float(gain)
     if offset is None:
         base = None
         if scale_hint is not None:

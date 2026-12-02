@@ -46,7 +46,7 @@ export function ViewGrid({
   tensorNames,
 }: ViewGridProps) {
   const { maximizedView, toggleMaximizeView } = useLayoutStore();
-  const { toggleView, panelTensorOverrides, setPanelTensor, clearPanelTensor, gridLayout } = useAppStore();
+  const { toggleView, panelTensorOverrides, setPanelTensor, clearPanelTensor, gridLayout, laneWeights } = useAppStore();
 
   const layout = GRID_LAYOUTS[gridLayout] ?? DEFAULT_SLOT_LAYOUT;
 
@@ -88,7 +88,7 @@ export function ViewGrid({
             <div
               key={row.id}
               className={rowClassName}
-              style={rowActive ? { minHeight: `${row.minHeight}px`, flex: `1 1 ${row.minHeight}px` } : undefined}
+              style={rowActive ? { minHeight: `${row.minHeight}px`, flex: `${laneWeights[row.id] ?? 1} 1 ${row.minHeight}px` } : undefined}
             >
               {row.slots.map((slot) => {
                 // Slot identity (slotId ?? viewId) keys viewElements / overrides

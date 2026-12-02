@@ -19,6 +19,7 @@ from fastapi import APIRouter
 from tensorscope.server.models import (
     ApiErrorDTO,
     PairActiveTensorDTO,
+    PairBandDTO,
     PairChannelsDTO,
     PairDisplayDTO,
     PairEventStepDTO,
@@ -68,7 +69,15 @@ def put_views(body: PairViewsDTO, session: SessionState = SessionStateDep) -> Pa
 def put_layout(body: PairLayoutDTO, session: SessionState = SessionStateDep) -> PairUiDTO:
     """Set the grid preset and/or per-slot tensor routing (multi-probe lanes)."""
     _, state = session
-    state.set_pair_layout(body.grid_layout, body.panel_tensors)
+    state.set_pair_layout(body.grid_layout, body.panel_tensors, body.row_weights)
+    return state.pair_ui_dto()
+
+
+@router.put("/band", response_model=PairUiDTO, responses={400: {"model": ApiErrorDTO}})
+def put_band(body: PairBandDTO, session: SessionState = SessionStateDep) -> PairUiDTO:
+    """Set (both None clears) the timeseries band-filter overlay."""
+    _, state = session
+    state.set_band(body.lo_hz, body.hi_hz)
     return state.pair_ui_dto()
 
 

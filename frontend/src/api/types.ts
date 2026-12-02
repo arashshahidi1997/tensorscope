@@ -71,6 +71,10 @@ export type PairUiDTO = {
   panel_tensors?: Record<string, string>;
   /** Per-tensor view-time offsets (event-aligned day lanes). */
   time_offsets?: Record<string, number>;
+  /** Band-filter overlay [lo_hz, hi_hz], or null = off. */
+  band?: [number, number] | null;
+  /** Agent-set per-row height weights (row id → flex-grow). */
+  row_weights?: Record<string, number>;
 };
 
 export type EventStyleDTO = {

@@ -126,6 +126,7 @@ class PairContext:
         *,
         grid_layout: str | None = None,
         panel_tensors: dict[str, str] | None = None,
+        row_weights: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Set the view-grid preset and/or per-panel tensor routing.
 
@@ -138,7 +139,22 @@ class PairContext:
         """
         resp = self._client.put(
             "/api/v1/pair/layout",
-            json={"grid_layout": grid_layout, "panel_tensors": panel_tensors},
+            json={
+                "grid_layout": grid_layout,
+                "panel_tensors": panel_tensors,
+                "row_weights": row_weights,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_band(
+        self, lo_hz: float | None = None, hi_hz: float | None = None
+    ) -> dict[str, Any]:
+        """Band-filter overlay on the timeseries rows (e.g. 0.5–4 slow waves,
+        120–250 ripples); call with no args to turn it off."""
+        resp = self._client.put(
+            "/api/v1/pair/band", json={"lo_hz": lo_hz, "hi_hz": hi_hz}
         )
         resp.raise_for_status()
         return resp.json()

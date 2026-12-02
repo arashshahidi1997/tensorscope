@@ -42,8 +42,13 @@ type StreamMessage =
   | { type: "sidebar_changed"; payload: { tab: string } }
   | {
       type: "layout_changed";
-      payload: { grid_layout: string | null; panel_tensors: Record<string, string> };
+      payload: {
+        grid_layout: string | null;
+        panel_tensors: Record<string, string>;
+        row_weights?: Record<string, number>;
+      };
     }
+  | { type: "band_changed"; payload: { band: [number, number] | null } }
   | { type: "time_offset_changed"; payload: { tensor: string; offset_s: number } };
 
 export interface PairingStreamOptions {
@@ -221,6 +226,7 @@ const GRID_LAYOUT_IDS = ["default", "signal_space", "spectral", "events", "probe
 function applyServerLayout(
   gridLayout: string | null | undefined,
   panelTensors: Record<string, string> | null | undefined,
+  rowWeights?: Record<string, number> | null,
 ): void {
   const app = useAppStore.getState();
   if (
@@ -236,6 +242,23 @@ function applyServerLayout(
     // and left unrouted slots erroring (D4R round 4 #2). The agent's map is
     // the whole routing; unrouted slots fall back to the active tensor.
     useAppStore.setState({ panelTensorOverrides: { ...panelTensors } });
+  }
+  if (rowWeights) {
+    useAppStore.setState({ laneWeights: { ...rowWeights } });
+  }
+}
+
+/** Apply the agent's band overlay: [lo, hi] → custom band on; null → off. */
+function applyServerBand(band: [number, number] | null | undefined): void {
+  const app = useAppStore.getState();
+  if (
+    Array.isArray(band) && band.length === 2 &&
+    Number.isFinite(band[0]) && Number.isFinite(band[1])
+  ) {
+    app.setBandCustom(band[0], band[1]);
+    app.setBandPreset("custom");
+  } else if (band === null) {
+    app.setBandPreset("off");
   }
 }
 
@@ -276,8 +299,11 @@ export function applyPairUiDiff(
   }
   // Layout before channels/views: setGridLayout resets activeViews and the
   // per-slot routing, so the later fields must land on top of it.
-  if (changed("grid_layout") || changed("panel_tensors")) {
-    applyServerLayout(ui.grid_layout, ui.panel_tensors);
+  if (changed("grid_layout") || changed("panel_tensors") || changed("row_weights")) {
+    applyServerLayout(ui.grid_layout, ui.panel_tensors, ui.row_weights);
+  }
+  if (prev !== null && changed("band")) {
+    applyServerBand(ui.band ?? null);
   }
   if (changed("visible_channels")) {
     useAppStore.getState().setPairChannels(ui.visible_channels ?? null);
@@ -368,7 +394,14 @@ export function handlePairingMessage(raw: string, queryClient: QueryClient): voi
       if (msg.payload?.tab) applyServerSidebarTab(msg.payload.tab);
       break;
     case "layout_changed":
-      applyServerLayout(msg.payload?.grid_layout, msg.payload?.panel_tensors);
+      applyServerLayout(
+        msg.payload?.grid_layout,
+        msg.payload?.panel_tensors,
+        msg.payload?.row_weights,
+      );
+      break;
+    case "band_changed":
+      applyServerBand(msg.payload?.band ?? null);
       break;
     case "time_offset_changed":
       // The offset is applied server-side inside the slice; refetch.

@@ -13,6 +13,7 @@
  * from WorkspaceMain (the registry entry is a placeholder).
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { stackEventAverageSeries } from "./eventAverageStack";
 import {
   decodeArrowSlice,
   extractEventAverage,
@@ -45,6 +46,9 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
   const [post, setPost] = useState(1.0);
   const [aggregate, setAggregate] = useState<EventAverageAggregate>("mean");
   const [poolChannels, setPoolChannels] = useState(false);
+  // Stack multi-row averages like the timeseries (laminar profile) instead
+  // of overlaying them on one axis (D4R round 5 (a)). Default on.
+  const [stacked, setStacked] = useState(true);
   const [maxEvents, setMaxEvents] = useState(200);
 
   // Auto-pick the first stream once it shows up
@@ -136,6 +140,11 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
     const lagHi = lags[lags.length - 1];
     const lagRange = lagHi - lagLo || 1;
     const visible = selectVisibleSeries(trace.series);
+    // Stacked laminar layout: per-row additive offsets, row 0 on top.
+    const stackLayout = stacked
+      ? stackEventAverageSeries(visible)
+      : { offsets: visible.map(() => 0), rowOffset: 0 };
+    const offs = stackLayout.offsets;
 
     // y range across all visible series (and band if present)
     let yMin = Infinity;
@@ -145,17 +154,18 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       (bandRef.current?.series ?? []).map((s) => [s.key, s.values] as const),
     );
 
-    for (const s of visible) {
+    visible.forEach((s, idx) => {
       for (let i = 0; i < s.values.length; i++) {
         const v = s.values[i];
         if (!Number.isFinite(v)) continue;
+        const shifted = v + offs[idx];
         const std = bandByKey.get(s.key)?.[i];
-        const lo = Number.isFinite(std) ? v - (std as number) : v;
-        const hi = Number.isFinite(std) ? v + (std as number) : v;
+        const lo = Number.isFinite(std) ? shifted - (std as number) : shifted;
+        const hi = Number.isFinite(std) ? shifted + (std as number) : shifted;
         if (lo < yMin) yMin = lo;
         if (hi > yMax) yMax = hi;
       }
-    }
+    });
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
       yMin = -1;
       yMax = 1;
@@ -211,12 +221,15 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       const x = lagToX(lag);
       ctx.fillText(lag.toFixed(2), x, MARGIN.top + plotH + 14);
     }
-    ctx.textAlign = "right";
-    for (let i = 0; i < 3; i++) {
-      const frac = i / 2;
-      const v = yMax - frac * yRange;
-      const y = valToY(v);
-      ctx.fillText(v.toExponential(1), MARGIN.left - 4, y + 3);
+    if (stackLayout.rowOffset === 0) {
+      // Absolute y ticks only make sense unstacked; stacked mode labels rows.
+      ctx.textAlign = "right";
+      for (let i = 0; i < 3; i++) {
+        const frac = i / 2;
+        const v = yMax - frac * yRange;
+        const y = valToY(v);
+        ctx.fillText(v.toExponential(1), MARGIN.left - 4, y + 3);
+      }
     }
     ctx.textAlign = "center";
     ctx.fillText("lag (s)", MARGIN.left + plotW / 2, h - 4);
@@ -224,16 +237,16 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
     // Std band (only when bandData present and matches per-series key).
     if (bandByKey.size > 0) {
       ctx.fillStyle = "rgba(115, 210, 222, 0.18)";
-      for (const s of visible) {
+      visible.forEach((s, idx) => {
         const stds = bandByKey.get(s.key);
-        if (!stds) continue;
+        if (!stds) return;
         ctx.beginPath();
         for (let i = 0; i < lags.length; i++) {
           const v = s.values[i];
           const sd = stds[i];
           if (!Number.isFinite(v) || !Number.isFinite(sd)) continue;
           const x = lagToX(lags[i]);
-          const y = valToY(v + (sd as number));
+          const y = valToY(v + offs[idx] + (sd as number));
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
@@ -242,12 +255,12 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
           const sd = stds[i];
           if (!Number.isFinite(v) || !Number.isFinite(sd)) continue;
           const x = lagToX(lags[i]);
-          const y = valToY(v - (sd as number));
+          const y = valToY(v + offs[idx] - (sd as number));
           ctx.lineTo(x, y);
         }
         ctx.closePath();
         ctx.fill();
-      }
+      });
     }
 
     // Mean / aggregate lines
@@ -271,7 +284,7 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
           continue;
         }
         const x = lagToX(lags[i]);
-        const y = valToY(v);
+        const y = valToY(v + offs[idx]);
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -281,6 +294,18 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       }
       ctx.stroke();
     });
+    // Stacked mode: per-row labels at each row's baseline, left of the plot.
+    if (stackLayout.rowOffset > 0) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.75)";
+      ctx.font = "9px sans-serif";
+      ctx.textAlign = "right";
+      visible.forEach((s, idx) => {
+        const y = valToY(offs[idx]);
+        if (y > MARGIN.top - 2 && y < MARGIN.top + plotH + 2) {
+          ctx.fillText(s.label.slice(0, 12), MARGIN.left - 4, y + 3);
+        }
+      });
+    }
   };
 
   useLayoutEffect(() => {
@@ -303,7 +328,7 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
   useEffect(() => {
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [traceData, bandData]);
+  }, [traceData, bandData, stacked]);
 
   if (eventStreams.length === 0) {
     return (
@@ -398,6 +423,15 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
           title="Average across channels for a single pooled trace"
         >
           pool
+        </button>
+        <button
+          type="button"
+          className={`ts-tool${stacked ? " active" : ""}`}
+          style={{ width: "auto", height: "auto", padding: "2px 10px" }}
+          onClick={() => setStacked((v) => !v)}
+          title="Stack per-row averages like the timeseries (laminar profile) instead of overlaying them"
+        >
+          stack
         </button>
         {traceQuery.isFetching && <span style={{ opacity: 0.6 }}>computing…</span>}
         {traceQuery.isError && (
