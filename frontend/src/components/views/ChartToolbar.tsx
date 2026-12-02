@@ -8,6 +8,12 @@
  * The drag / scroll / inspect controls follow Bokeh's category model:
  * one active drag tool, one active scroll tool, zero-or-more inspectors.
  * https://docs.bokeh.org/en/latest/docs/user_guide/interaction/tools.html
+ *
+ * Non-modal twist (better than vanilla Bokeh): the drag buttons pick the
+ * *primary* drag tool, but the other is always available on Shift+drag — so
+ * pan and box-zoom are never mutually exclusive. Wheel-zoom (x on the plot,
+ * y on the axis gutter) stays live alongside, so x-zoom / y-zoom / drag are
+ * three simultaneous mechanisms, none of which is a mode you switch into.
  */
 import { useEffect, useRef, useState } from "react";
 import type { GestureTool, YMode } from "./useChartTools";
@@ -59,13 +65,13 @@ export function ChartToolbar({
       <button
         type="button"
         className={`ts-tool${activeTool === "zoom" ? " active" : ""}`}
-        title="Box zoom (b) — drag to zoom a region"
+        title="Box zoom (b) — primary drag zooms a region; Shift+drag pans"
         onClick={() => onSetTool("zoom")}
       >&#x229E;</button>
       <button
         type="button"
         className={`ts-tool${activeTool === "pan" ? " active" : ""}`}
-        title="Pan (p) — drag to scroll"
+        title="Pan (p) — primary drag scrolls; Shift+drag box-zooms"
         onClick={() => onSetTool("pan")}
       >&#x27FA;</button>
       <div className="ts-toolbar-sep" />

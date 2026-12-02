@@ -1,12 +1,35 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach } from "vitest";
-import { useMaskStore } from "./maskStore";
+import { useMaskStore, fullyMaskedRowsCols } from "./maskStore";
 
 const getStore = () => useMaskStore.getState();
 
 beforeEach(() => {
   window.localStorage.clear();
   useMaskStore.setState({ masks: {} });
+});
+
+describe("fullyMaskedRowsCols (ML-major, non-square)", () => {
+  // nAP=3, nML=4 → flat id = ml*3 + ap. A square grid would hide AP↔ML swaps.
+  it("detects a fully-masked AP row", () => {
+    const masked = new Set([1, 4, 7, 10]); // {ml*3+1 : ml=0..3} = AP row 1
+    const { rows, cols } = fullyMaskedRowsCols(masked, 3, 4);
+    expect([...rows]).toEqual([1]);
+    expect([...cols]).toEqual([]);
+  });
+
+  it("detects a fully-masked ML column", () => {
+    const masked = new Set([6, 7, 8]); // {2*3+ap : ap=0..2} = ML col 2
+    const { rows, cols } = fullyMaskedRowsCols(masked, 3, 4);
+    expect([...cols]).toEqual([2]);
+    expect([...rows]).toEqual([]);
+  });
+
+  it("flags neither for a partial mask", () => {
+    const { rows, cols } = fullyMaskedRowsCols(new Set([1, 4]), 3, 4);
+    expect(rows.size).toBe(0);
+    expect(cols.size).toBe(0);
+  });
 });
 
 describe("setMask", () => {
@@ -39,37 +62,39 @@ describe("toggleId", () => {
 });
 
 describe("toggleRow", () => {
+  // ML-major flat id = ml*nAP + ap (ADR-0012). toggleRow(tensor, apIdx, nAP, nML).
   it("masks the entire AP row when no cells in it are masked", () => {
-    // 4×4 grid, ap=2, nML=4 → row ids = [8, 9, 10, 11]
-    getStore().toggleRow("lfp", 2, 4);
-    expect(getStore().masks.lfp).toEqual([8, 9, 10, 11]);
+    // 4×4 grid, ap=2 → row ids = {ml*nAP + 2} = [2, 6, 10, 14]
+    getStore().toggleRow("lfp", 2, 4, 4);
+    expect(getStore().masks.lfp).toEqual([2, 6, 10, 14]);
   });
 
   it("unmasks the entire AP row when all cells are already masked", () => {
-    getStore().toggleRow("lfp", 1, 4); // ids = [4,5,6,7]
-    expect(getStore().masks.lfp).toEqual([4, 5, 6, 7]);
-    getStore().toggleRow("lfp", 1, 4);
+    getStore().toggleRow("lfp", 1, 4, 4); // ids = [1,5,9,13]
+    expect(getStore().masks.lfp).toEqual([1, 5, 9, 13]);
+    getStore().toggleRow("lfp", 1, 4, 4);
     expect("lfp" in getStore().masks).toBe(false);
   });
 
   it("masks the rest of the row if it's only partially masked", () => {
-    getStore().setMask("lfp", [4]); // partial: only (ap=1, ml=0) masked
-    getStore().toggleRow("lfp", 1, 4);
-    expect(getStore().masks.lfp).toEqual([4, 5, 6, 7]);
+    getStore().setMask("lfp", [1]); // partial: only (ap=1, ml=0) masked → id 0*4+1=1
+    getStore().toggleRow("lfp", 1, 4, 4);
+    expect(getStore().masks.lfp).toEqual([1, 5, 9, 13]);
   });
 });
 
 describe("toggleCol", () => {
+  // toggleCol(tensor, mlIdx, nAP); ML-major col ids = {ml*nAP + ap}.
   it("masks the entire ML column when no cells in it are masked", () => {
-    // 4×4 grid, ml=2, nAP=4 → col ids = [2, 6, 10, 14]
-    getStore().toggleCol("lfp", 2, 4, 4);
-    expect(getStore().masks.lfp).toEqual([2, 6, 10, 14]);
+    // 4×4 grid, ml=2 → col ids = {2*nAP + ap} = [8, 9, 10, 11]
+    getStore().toggleCol("lfp", 2, 4);
+    expect(getStore().masks.lfp).toEqual([8, 9, 10, 11]);
   });
 
   it("unmasks the entire ML column when all cells are already masked", () => {
-    getStore().toggleCol("lfp", 0, 4, 4); // ids = [0,4,8,12]
-    expect(getStore().masks.lfp).toEqual([0, 4, 8, 12]);
-    getStore().toggleCol("lfp", 0, 4, 4);
+    getStore().toggleCol("lfp", 0, 4); // ids = [0,1,2,3]
+    expect(getStore().masks.lfp).toEqual([0, 1, 2, 3]);
+    getStore().toggleCol("lfp", 0, 4);
     expect("lfp" in getStore().masks).toBe(false);
   });
 });

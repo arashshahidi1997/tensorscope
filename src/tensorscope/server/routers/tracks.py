@@ -12,7 +12,8 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
-from tensorscope.server.models import ApiErrorDTO, ScalarSeriesDTO, TrackMetaDTO
+from tensorscope.pairing.wire import payload_to_dataarray
+from tensorscope.server.models import ApiErrorDTO, ScalarSeriesDTO, TrackMetaDTO, TrackPostDTO
 from tensorscope.server.routers.deps import SessionState, SessionStateDep
 from tensorscope.server.state import (
     list_track_meta,
@@ -29,6 +30,18 @@ def list_tracks(session: SessionState = SessionStateDep) -> list[dict[str, Any]]
     """List metadata for every context track on the session."""
     _, state = session
     return list_track_meta(state)
+
+
+@router.post("", response_model=TrackMetaDTO, responses={400: {"model": ApiErrorDTO}})
+def post_track(body: TrackPostDTO, session: SessionState = SessionStateDep) -> dict[str, Any]:
+    """Register or replace a runtime context track (agent-pairing API).
+
+    A categorical track named ``brainstate`` also becomes the session's
+    brainstate source (hypnogram strip + overlays). ValueError → 400.
+    """
+    _, state = session
+    da = payload_to_dataarray(body.payload)
+    return state.register_track(body.name, da)
 
 
 @router.get(

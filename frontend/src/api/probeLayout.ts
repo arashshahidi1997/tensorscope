@@ -4,7 +4,7 @@
  * Resolves the per-electrode region annotations served by GET
  * /probe_layout into lookups the spatial map and timeseries views need:
  *
- *   - `regionByFlatId`   — flat id (ap * nML + ml) → region string
+ *   - `regionByFlatId`   — ML-major flat id (ml * nAP + ap, ADR-0012) → region string
  *   - `regionByChannel`  — channel index → region string
  *   - `palette`          — region → distinct hex color (stable per session)
  *
@@ -30,7 +30,7 @@ const REGION_PALETTE = [
 ] as const;
 
 export type RegionResolver = {
-  /** flat id (apIdx * nML + mlIdx) → region label, when available. */
+  /** ML-major flat id (mlIdx * nAP + apIdx, ADR-0012) → region label, when available. */
   regionByFlatId: Map<number, string>;
   /** channel index → region label, when available. */
   regionByChannel: Map<number, string>;
@@ -50,13 +50,14 @@ const EMPTY_RESOLVER: RegionResolver = {
 /**
  * Build a region resolver from a probe-layout DTO.
  *
- * ``nML`` is required to compute a flat id from (ap, ml). Pass the spatial
- * map's column count. When ``layout`` is null/undefined, returns a sentinel
- * empty resolver so callers can wire it through unconditionally.
+ * ``nAP`` is required to compute the ML-major flat id (`ml*nAP + ap`, ADR-0012)
+ * from (ap, ml). Pass the spatial map's row count. When ``layout`` is
+ * null/undefined, returns a sentinel empty resolver so callers can wire it
+ * through unconditionally.
  */
 export function buildRegionResolver(
   layout: ProbeLayoutDTO | null | undefined,
-  nML: number,
+  nAP: number,
 ): RegionResolver {
   if (!layout || layout.electrodes.length === 0) return EMPTY_RESOLVER;
   const regionByFlatId = new Map<number, string>();
@@ -67,8 +68,8 @@ export function buildRegionResolver(
     if (el.channel_id !== null && el.channel_id !== undefined) {
       regionByChannel.set(el.channel_id, el.region);
     }
-    if (el.ap !== null && el.ml !== null && el.ap !== undefined && el.ml !== undefined && nML > 0) {
-      regionByFlatId.set(el.ap * nML + el.ml, el.region);
+    if (el.ap !== null && el.ml !== null && el.ap !== undefined && el.ml !== undefined && nAP > 0) {
+      regionByFlatId.set(el.ml * nAP + el.ap, el.region);
     }
     if (!regionsInOrder.includes(el.region)) regionsInOrder.push(el.region);
   }

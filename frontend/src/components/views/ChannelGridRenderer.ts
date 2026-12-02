@@ -59,6 +59,22 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
   /** Map from electrode id → its cell rect for hit-testing. */
   private cellMap = new Map<number, { apIdx: number; mlIdx: number }>();
 
+  /** Cell geometry for overlay positioning (the row/col mask blobs). Values are
+   *  in the renderer's internal canvas-pixel space; callers convert to
+   *  DPR-independent fractions: x = (offsetX + ml*cellW + cellW/2) / width,
+   *  y = (offsetY + ap*cellH + cellH/2) / height. */
+  getCellMetrics(): {
+    cellW: number; cellH: number; offsetX: number; offsetY: number;
+    nAP: number; nML: number; width: number; height: number;
+  } {
+    return {
+      cellW: this.cellW, cellH: this.cellH,
+      offsetX: this.offsetX, offsetY: this.offsetY,
+      nAP: this.nAP, nML: this.nML,
+      width: this.width, height: this.height,
+    };
+  }
+
   init(canvas: HTMLCanvasElement, width: number, height: number): void {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
@@ -81,12 +97,22 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
       colormap = "sequential",
       smoothing = false,
       showCellBorders = false,
+      maskMode = true,
       squareCells = false,
       regionByFlatId,
       regionPalette,
     } = options;
     this.nAP = nAP;
     this.nML = nML;
+
+    // Zero-size grid (a spatial panel transiently routed to a non-grid
+    // tensor, or data not yet arrived): clear instead of crashing — a 0-width
+    // createImageData throws IndexSizeError and took the whole workspace down
+    // (D4R probe_lanes crash, 2026-12-02).
+    if (!(nAP > 0) || !(nML > 0)) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      return;
+    }
 
     // Audit A2: render the value tiles into an ImageData of native grid
     // resolution (nML × nAP), then drawImage onto the visible canvas. Default
@@ -121,7 +147,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
 
     // Build lookup for masked-aware rendering.
     const cellByPos = new Map<number, SpatialCellWithId>();
-    for (const c of cells) cellByPos.set(c.apIdx * nML + c.mlIdx, c);
+    for (const c of cells) cellByPos.set(c.mlIdx * nAP + c.apIdx, c);  // ML-major
 
     // 1. Build the per-cell value image — masked cells are transparent in
     //    this layer (we'll paint the hatch overlay on top), so the smoothing
@@ -129,18 +155,23 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     const img = ctx.createImageData(nML, nAP);
     for (let ap = 0; ap < nAP; ap++) {
       for (let ml = 0; ml < nML; ml++) {
-        const flatId = ap * nML + ml;
+        const flatId = ml * nAP + ap;  // ML-major channel id (matches maskSet)
         const isMasked = maskSet ? maskSet.has(flatId) : false;
         const cell = cellByPos.get(flatId);
-        const px = (ap * nML + ml) * 4;
+        const px = (ap * nML + ml) * 4;  // ImageData buffer index (row=ap, col=ml) — display, NOT the channel id
         if (isMasked) {
-          // Solid neutral fill so a smoothing blit doesn't leak data colour
-          // into the masked footprint; the hatched overlay paints on top.
-          img.data[px + 0] = 42;  // matches #2a2f36 below
-          img.data[px + 1] = 47;
-          img.data[px + 2] = 54;
-          img.data[px + 3] = 255;
           this.cellMap.set(flatId, { apIdx: ap, mlIdx: ml });
+          if (maskMode) {
+            // Solid neutral fill so a smoothing blit doesn't leak data colour
+            // into the masked footprint; the hatched overlay paints on top.
+            img.data[px + 0] = 42;  // matches #2a2f36 below
+            img.data[px + 1] = 47;
+            img.data[px + 2] = 54;
+            img.data[px + 3] = 255;
+          } else {
+            // Hidden entirely outside mask mode (server already NaNs it).
+            img.data[px + 3] = 0;
+          }
         } else if (cell !== undefined) {
           const [r, g, b] = lookupColor(cell.value, minValue, maxValue, colorScale, lut);
           img.data[px + 0] = r;
@@ -205,7 +236,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     const hasRegionOverlay = !!(regionByFlatId && regionByFlatId.size > 0);
     for (let ap = 0; ap < nAP; ap++) {
       for (let ml = 0; ml < nML; ml++) {
-        const flatId = ap * nML + ml;
+        const flatId = ml * nAP + ap;  // ML-major channel id (matches maskSet / regionByFlatId)
         const x = this.offsetX + ml * this.cellW;
         const y = this.offsetY + ap * this.cellH;
         const isMasked = maskSet ? maskSet.has(flatId) : false;
@@ -239,7 +270,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
           }
         }
 
-        if (isMasked) {
+        if (isMasked && maskMode) {
           ctx.strokeStyle = "#5a6068";
           ctx.lineWidth = 0.5;
           const step = 4;
@@ -279,7 +310,7 @@ export class ChannelGridRenderer implements SpatialRendererBackend {
     const mlIdx = Math.floor((x - this.offsetX) / this.cellW);
     const apIdx = Math.floor((y - this.offsetY) / this.cellH);
     if (mlIdx < 0 || mlIdx >= this.nML || apIdx < 0 || apIdx >= this.nAP) return null;
-    return apIdx * this.nML + mlIdx;
+    return mlIdx * this.nAP + apIdx;  // ML-major flat id (ADR-0012)
   }
 
   dispose(): void {

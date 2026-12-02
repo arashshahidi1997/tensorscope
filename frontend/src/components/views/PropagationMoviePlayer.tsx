@@ -113,7 +113,7 @@ export function PropagationMoviePlayer({
         // RAF loop only does an O(n_cells) draw per tick — no decode.
         cellsCache.current = m.frames.map((frame) =>
           frame.cells.map((c) => ({
-            id: c.ap * m.nML + c.ml,
+            id: c.ml * m.nAP + c.ap,  // ML-major (ADR-0012)
             apIdx: c.ap,
             mlIdx: c.ml,
             value: c.value,
@@ -238,8 +238,8 @@ export function PropagationMoviePlayer({
     const rect = canvas.getBoundingClientRect();
     const id = rendererRef.current.hitTest(e.clientX - rect.left, e.clientY - rect.top);
     if (id === null) return;
-    const apIdx = Math.floor(id / movie.nML);
-    const mlIdx = id % movie.nML;
+    const mlIdx = Math.floor(id / movie.nAP);  // ML-major: id = ml*nAP + ap (ADR-0012)
+    const apIdx = id % movie.nAP;
     onSelectCell?.(apIdx, mlIdx);
   };
 

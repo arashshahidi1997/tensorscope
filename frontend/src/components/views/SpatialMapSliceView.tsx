@@ -4,10 +4,9 @@ import { buildRegionResolver } from "../../api/probeLayout";
 import { useProbeLayoutQuery } from "../../api/queries";
 import { useAppStore } from "../../store/appStore";
 import { useSelectionStore } from "../../store/selectionStore";
-import { useMaskStore } from "../../store/maskStore";
+import { useMaskStore, fullyMaskedRowsCols } from "../../store/maskStore";
 import { ChannelGridRenderer } from "./ChannelGridRenderer";
 import { ColorBar } from "./ColorBar";
-import { CoordReadout, joinCoords } from "./CoordReadout";
 import { unmaskedCellRange } from "./colorRange";
 import type { SpatialCellWithId } from "./SpatialRenderer";
 import type { SliceViewProps } from "./viewTypes";
@@ -22,6 +21,9 @@ type SpatialMapProps = Omit<SliceViewProps, "slice"> & {
   colorScale?: "sequential" | "cyclical";
   hoveredId?: number | null;
   selectedIds?: number[];
+  /** Locked color range [min,max] — overrides per-frame autoscaling. Used during
+   *  playback so the colormap doesn't flicker as frames change. */
+  valueRange?: [number, number] | null;
 };
 
 export function SpatialMapSliceView({
@@ -33,6 +35,7 @@ export function SpatialMapSliceView({
   colorScale = "sequential",
   hoveredId = null,
   selectedIds = [],
+  valueRange = null,
   tensorName,
 }: SpatialMapProps & { tensorName?: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -46,6 +49,18 @@ export function SpatialMapSliceView({
   const maskTensor = tensorName ?? globalTensor;
   const maskedArray = useMaskStore((s) => (maskTensor ? s.masks[maskTensor] : undefined));
   const maskedSet = maskedArray ? new Set(maskedArray) : undefined;
+
+  // Mask mode (ADR-0012 / NS2-style): cell click toggles the mask, row/col blobs
+  // appear, masked cells render hatched (vs hidden outside mask mode).
+  const maskingMode = useAppStore((s) => s.maskingMode);
+  const toggleId = useMaskStore((s) => s.toggleId);
+  const toggleRow = useMaskStore((s) => s.toggleRow);
+  const toggleCol = useMaskStore((s) => s.toggleCol);
+  // Cell geometry (px) for positioning the row/col blob overlay; refreshed after
+  // each render so blobs stay aligned through resizes.
+  const [cellMetrics, setCellMetrics] = useState<
+    ReturnType<ChannelGridRenderer["getCellMetrics"]> | null
+  >(null);
 
   // Shared hovered electrode (set on hover via onHoverElectrode → store). Read
   // it back so the cell under the cursor is highlighted — and so hovering one
@@ -79,13 +94,19 @@ export function SpatialMapSliceView({
 
   if (rawCells.length > 0) {
     const nML = Math.max(...rawCells.map((c) => c.ml)) + 1;
+    const nAP = Math.max(...rawCells.map((c) => c.ap)) + 1;
     nMLRef.current = nML;
-    nAPRef.current = Math.max(...rawCells.map((c) => c.ap)) + 1;
+    nAPRef.current = nAP;
     // Color range excludes masked channels so a bad channel doesn't wash out
-    // the colormap for the rest.
-    [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nML, maskedSet);
+    // the colormap for the rest. A caller-supplied `valueRange` (playback
+    // color-lock) overrides the per-frame autoscale.
+    if (valueRange && Number.isFinite(valueRange[0]) && Number.isFinite(valueRange[1]) && valueRange[1] > valueRange[0]) {
+      [minValueRef.current, maxValueRef.current] = valueRange;
+    } else {
+      [minValueRef.current, maxValueRef.current] = unmaskedCellRange(rawCells, nAP, maskedSet);
+    }
     cellsRef.current = rawCells.map((c) => ({
-      id: c.ap * nML + c.ml,
+      id: c.ml * nAP + c.ap,  // ML-major (ADR-0012)
       apIdx: c.ap,
       mlIdx: c.ml,
       value: c.value,
@@ -96,11 +117,11 @@ export function SpatialMapSliceView({
     nMLRef.current = 0;
   }
 
-  // Resolve the probe layout against the current grid width. Memoising
-  // here avoids rebuilding the Map on hover-only renders.
+  // Resolve the probe layout against the current grid height (nAP — the ML-major
+  // flat-id multiplier). Memoising here avoids rebuilding the Map on hover-only renders.
   const regionResolver = useMemo(
-    () => buildRegionResolver(probeLayout, nMLRef.current),
-    [probeLayout, nMLRef.current],
+    () => buildRegionResolver(probeLayout, nAPRef.current),
+    [probeLayout, nAPRef.current],
   );
 
   // Initialize renderer when canvas mounts, and handle resize via ResizeObserver.
@@ -141,6 +162,7 @@ export function SpatialMapSliceView({
         regionByFlatId: regionResolver.regionByFlatId,
         regionPalette: regionResolver.palette,
       });
+      setCellMetrics(renderer.getCellMetrics());
     });
 
     ro.observe(container);
@@ -164,13 +186,15 @@ export function SpatialMapSliceView({
       minValue: minValueRef.current,
       maxValue: maxValueRef.current,
       maskedIds: maskedSet,
+      maskMode: maskingMode,
       colormap: "jet",
       smoothing: false,
       squareCells: true,
       regionByFlatId: regionResolver.regionByFlatId,
       regionPalette: regionResolver.palette,
     });
-  }, [slice, v2Cells, colorScale, hoveredId, storeHovered, selectedIds, maskedArray, regionResolver]);
+    setCellMetrics(renderer.getCellMetrics());
+  }, [slice, v2Cells, valueRange, colorScale, hoveredId, storeHovered, selectedIds, maskedArray, maskingMode, regionResolver]);
 
   const handleClick = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -181,13 +205,18 @@ export function SpatialMapSliceView({
       const y = e.clientY - rect.top;
       const id = rendererRef.current.hitTest(x, y);
       if (id === null) return;
-      // Recover (apIdx, mlIdx) from id.
-      const nML = nMLRef.current;
-      const apIdx = Math.floor(id / nML);
-      const mlIdx = id % nML;
+      // In mask mode a cell click toggles its mask (id is the ML-major flat id
+      // ml*nAP+ap, ADR-0012); otherwise it focuses/drills down.
+      if (maskingMode) {
+        if (maskTensor) toggleId(maskTensor, id);
+        return;
+      }
+      const nAP = nAPRef.current;
+      const mlIdx = Math.floor(id / nAP);
+      const apIdx = id % nAP;
       onSelectCell?.(apIdx, mlIdx);
     },
-    [onSelectCell],
+    [onSelectCell, maskingMode, maskTensor, toggleId],
   );
 
   const handleMouseMove = useCallback(
@@ -230,19 +259,6 @@ export function SpatialMapSliceView({
       <div className="axis-y-label">AP</div>
       <div className="axis-y-ticks" />
       <div className="axis-canvas-area" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-        {(() => {
-          const hovAp = storeHovered != null ? Math.floor(storeHovered / nML) : null;
-          const hovMl = storeHovered != null ? storeHovered % nML : null;
-          const hovering = storeHovered != null;
-          const ap = hovering ? hovAp : selection.ap;
-          const ml = hovering ? hovMl : selection.ml;
-          return (
-            <CoordReadout
-              muted={!hovering}
-              text={joinCoords([ap != null ? `AP ${ap}` : null, ml != null ? `ML ${ml}` : null])}
-            />
-          );
-        })()}
         <div
           ref={containerRef}
           style={{
@@ -261,6 +277,49 @@ export function SpatialMapSliceView({
             onMouseMove={handleMouseMove}
             onMouseLeave={handleMouseLeave}
           />
+          {maskingMode && cellMetrics && cellMetrics.cellW > 0 && (() => {
+            const m = cellMetrics;
+            const { rows: fullRows, cols: fullCols } = fullyMaskedRowsCols(
+              maskedSet ?? new Set<number>(), m.nAP, m.nML,
+            );
+            const B = Math.max(5, Math.min(12, Math.min(m.cellH, m.cellW) * 0.7));
+            return (
+              <div style={{ position: "absolute", inset: 0, pointerEvents: "none", zIndex: 5 }}>
+                {/* Row blobs (left edge) — mask a whole AP row. */}
+                {Array.from({ length: m.nAP }, (_, ap) => (
+                  <button
+                    key={`row-${ap}`}
+                    type="button"
+                    className={`mask-blob${fullRows.has(ap) ? " masked" : ""}`}
+                    title={`Mask AP row ${ap}`}
+                    onClick={() => maskTensor && toggleRow(maskTensor, ap, m.nAP, m.nML)}
+                    style={{
+                      position: "absolute",
+                      top: m.offsetY + ap * m.cellH + m.cellH / 2 - B / 2,
+                      left: Math.max(0, m.offsetX - B - 1),
+                      width: B, height: B, pointerEvents: "auto",
+                    }}
+                  />
+                ))}
+                {/* Column blobs (top edge) — mask a whole ML column. */}
+                {Array.from({ length: m.nML }, (_, ml) => (
+                  <button
+                    key={`col-${ml}`}
+                    type="button"
+                    className={`mask-blob${fullCols.has(ml) ? " masked" : ""}`}
+                    title={`Mask ML column ${ml}`}
+                    onClick={() => maskTensor && toggleCol(maskTensor, ml, m.nAP)}
+                    style={{
+                      position: "absolute",
+                      left: m.offsetX + ml * m.cellW + m.cellW / 2 - B / 2,
+                      top: Math.max(0, m.offsetY - B - 1),
+                      width: B, height: B, pointerEvents: "auto",
+                    }}
+                  />
+                ))}
+              </div>
+            );
+          })()}
           {tooltip && (
             <div
               className="spatial-region-tooltip"

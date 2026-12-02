@@ -8,11 +8,11 @@ import { getColormapLUT } from "./colormaps";
 import { unmaskedRasterRange } from "./colorRange";
 import { useProbeLayoutQuery } from "../../api/queries";
 import { useAppStore, type BandPreset } from "../../store/appStore";
+import { useMaskStore } from "../../store/maskStore";
 import { useViewportStore } from "../../store/viewportStore";
 import { useChannelViewportShortcuts } from "./useChannelViewportShortcuts";
 import { CrosshairOverlay } from "./CrosshairOverlay";
 import { ColorScaleOverlay } from "./ColorBar";
-import { CoordReadout, fmtTime } from "./CoordReadout";
 import type { BrainstateIntervalDTO, EventRecordDTO } from "../../api/types";
 import type { SliceViewProps } from "./viewTypes";
 import { ChartToolbar } from "./ChartToolbar";
@@ -23,6 +23,8 @@ import { TimeseriesNavStrip } from "./TimeseriesNavStrip";
 import { COINCIDENCE_COLOR } from "./eventStreamColors";
 import { resolveEventSpan } from "./eventFilterLogic";
 import { restackBandpassToRawMean } from "./timeseriesBandpass";
+import { seriesKeyFlatId } from "./timeseriesMask";
+import { describeSliceFidelity, parseRowOffsetUnits } from "./sliceFidelity";
 
 const COLORS = ["#d3ff68", "#73d2de", "#ff9770", "#c492ff", "#f4d35e", "#8bd450", "#ff6b9d", "#a8e6cf"];
 
@@ -57,6 +59,10 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
 
   type DragState = {
     active: boolean;
+    /** This drag is a box-zoom (vs a pan). Decided at mousedown via XOR of
+     *  the primary tool and the Shift key, so pan + box-zoom are always both
+     *  available — neither is a mode you have to leave the other for. */
+    boxZoom: boolean;
     startX: number;
     startMin: number;
     startMax: number;
@@ -67,6 +73,7 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
 
   const drag: DragState = {
     active: false,
+    boxZoom: false,
     startX: 0,
     startMin: 0,
     startMax: 0,
@@ -74,6 +81,11 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     cachedOverLeft: 0,
     cachedPlotW: 1,
   };
+
+  // Bokeh-style non-modal drag: the toolbar picks the *primary* drag tool;
+  // holding Shift gives the other one. So whichever you pick, pan stays
+  // reachable. `true` → this gesture box-zooms; `false` → it pans.
+  const isBoxZoom = (shift: boolean) => (refs.toolRef.current === "zoom") !== shift;
 
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   const overX = (clientX: number) => clamp(clientX - drag.cachedOverLeft, 0, drag.cachedPlotW);
@@ -94,7 +106,8 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     drag.startX = e.clientX - rect.left;
     drag.startMin = chart.scales.x.min ?? 0;
     drag.startMax = chart.scales.x.max ?? 1;
-    if (refs.toolRef.current === "pan") {
+    drag.boxZoom = isBoxZoom(e.shiftKey);
+    if (!drag.boxZoom) {
       over.style.cursor = "grabbing";
     } else {
       selBox.style.left = `${drag.startX}px`;
@@ -110,7 +123,7 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     if (Math.abs(dx) > 3) drag.moved = true;
     if (!drag.moved) return;
 
-    if (refs.toolRef.current === "pan") {
+    if (!drag.boxZoom) {
       const range = drag.startMax - drag.startMin;
       const shift = (-dx / drag.cachedPlotW) * range;
       chart.setScale("x", { min: drag.startMin + shift, max: drag.startMax + shift });
@@ -127,8 +140,8 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
     drag.active = false;
     const x = overX(e.clientX);
 
-    if (refs.toolRef.current === "pan") {
-      over.style.cursor = "grab";
+    if (!drag.boxZoom) {
+      over.style.cursor = isBoxZoom(false) ? "crosshair" : "grab";
       if (!drag.moved) {
         const t = fracToVal(x / drag.cachedPlotW);
         if (Number.isFinite(t)) refs.onSelectTimeRef.current?.(t);
@@ -216,7 +229,7 @@ function attachGestures(chart: uPlot, refs: GestureRefs): () => void {
   window.addEventListener("mouseup", onMouseUp);
   over.addEventListener("wheel", onWheel, { passive: false });
   chart.root.addEventListener("wheel", onWheelYAxis, { passive: false });
-  over.style.cursor = refs.toolRef.current === "pan" ? "grab" : "crosshair";
+  over.style.cursor = isBoxZoom(false) ? "crosshair" : "grab";
 
   return () => {
     over.removeEventListener("mousedown", onMouseDown);
@@ -245,10 +258,22 @@ function measureContainer(el: HTMLDivElement): MeasuredSize | null {
   return { width: Math.round(width), height: Math.round(height) };
 }
 
+/**
+ * Visible channel count for the stacked timeseries. 16 gives each trace enough
+ * vertical px to show structure; scroll with `[` / `]` to page the rest. Also the
+ * width of the channel-windowed fetch (ADR-0011 Phase 1) — exported so the request
+ * layer (WorkspaceMain → useWorkspaceData) windows to the same band the view draws.
+ * See `docs/design/channel-viewport.md`.
+ */
+export const N_VISIBLE = 16;
+/** Upper bound on agent-selected rows (pair mode) — sanity cap, not paging. */
+const PAIR_MAX_ROWS = 48;
+
 export function TimeseriesSliceView({
   slice,
   v2Data,
   v2BandpassData,
+  channelWindow,
   focusChannel,
   onClearFocusChannel,
   bandPreset,
@@ -265,7 +290,13 @@ export function TimeseriesSliceView({
   timeWindow,
   dataRange,
   rasterData,
+  channelLabels,
 }: Omit<SliceViewProps, "slice"> & {
+  /**
+   * Dataset-provided per-channel row names (`attrs.channel_labels`, indexed
+   * by flat channel id). Replaces the generic `Ch N` labels when present.
+   */
+  channelLabels?: string[] | null;
   /** v2-only: present for v1-staying callers, omitted once `v2Data` drives the view. */
   slice?: SliceViewProps["slice"];
   brainstateIntervals?: BrainstateIntervalDTO[];
@@ -274,6 +305,14 @@ export function TimeseriesSliceView({
   dataRange?: [number, number];
   v2Data?: ColumnarTimeseries | null;
   v2BandpassData?: ColumnarTimeseries | null;
+  /**
+   * Visible channel band (ADR-0011 Phase 1). When set, `v2Data` already holds
+   * ONLY these channels (the server windowed the fetch), so the view renders
+   * them directly and uses `.total` for the "X of N" chrome + scroll clamp
+   * instead of inferring the total from the fetched count. Null ⇒ legacy path:
+   * fetch all channels, slice to N_VISIBLE in-view (grid / small tensors).
+   */
+  channelWindow?: { start: number; total: number; channels: number[] } | null;
   bandPreset?: BandPreset;
   bandActive?: [number, number] | null;
   /**
@@ -301,6 +340,15 @@ export function TimeseriesSliceView({
    */
   rasterData?: Raster | null;
 }) {
+  // Mask mode (ADR-0012 / NS2-style): masked channels are hidden from the
+  // timeseries entirely (re-stacked); in mask mode, clicking a trace masks its
+  // nearest channel. Uses the active tensor's mask (single-probe target).
+  const maskingMode = useAppStore((s) => s.maskingMode);
+  const tsMaskTensor = useAppStore((s) => s.selectedTensor);
+  const tsMaskedArray = useMaskStore((s) => (tsMaskTensor ? s.masks[tsMaskTensor] : undefined));
+  const tsToggleId = useMaskStore((s) => s.toggleId);
+  const tsMaskedSet = useMemo(() => new Set(tsMaskedArray ?? []), [tsMaskedArray]);
+
   const rootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<uPlot | null>(null);
@@ -358,6 +406,24 @@ export function TimeseriesSliceView({
   // x-axis / cursor / event overlay (and lines up with the spectrogram). The
   // heatmap is blitted in a uPlot draw hook from a cached offscreen image.
   const displayMode = useAppStore((s) => s.timeseriesDisplayMode);
+  // Event-relative x ticks (pair round-5 follow-up): "event" renders every
+  // tick as t − cursor, so after an event_step BOTH lanes read "0 = event" —
+  // including an offset day lane, whose aligned event sits at the same
+  // shared-axis cursor (absolute day-2 times on a day-4 lane were
+  // meaningless for narration). Ref-fed so the axis closure needs no rebuild.
+  const timeAxisMode = useAppStore((s) => s.timeAxisMode);
+  const timeAxisModeRef = useRef(timeAxisMode);
+  useEffect(() => {
+    timeAxisModeRef.current = timeAxisMode;
+    const chart = chartRef.current;
+    if (chart) {
+      // No unit in the event label: each tick carries its own ("94.8 ms",
+      // "1.2 s"), and a fixed "(s)" reads wrong at ms zoom (D4R nit).
+      (chart.axes[0] as { label?: string }).label =
+        timeAxisMode === "event" ? "Time from event" : "Time (s)";
+      chart.redraw();
+    }
+  }, [timeAxisMode]);
   const setDisplayMode = useAppStore((s) => s.setTimeseriesDisplayMode);
   const isRaster = displayMode === "raster" && !!rasterData && rasterData.nChannels > 0;
   const isRasterRef = useRef(isRaster);
@@ -441,35 +507,130 @@ export function TimeseriesSliceView({
   // 16 channels + the taller signal row (viewGridLayout) give each trace
   // enough px to show structure. Scroll with [ / ] to page through the rest.
   // See `docs/design/channel-viewport.md`.
-  const N_VISIBLE = 16;
   const tsFirstChannel = useAppStore((s) => s.tsFirstChannel);
+  // Pair mode (friction 3): agent-chosen rows override the paging window.
+  const pairChannels = useAppStore((s) => s.pairChannels);
   // We don't yet know totalChannels at this point in the hook order — the
   // shortcut handler uses the slice's series length when it fires.
   // `totalChannels` is computed below in the memo; rather than thread it
   // through ref state, the shortcut just trusts the store + computes
   // the clamp inside `scrollChannels` based on what we know at call time.
 
-  const { times, series, totalChannels, firstChannel, inferredNML } = useMemo(() => {
+  const { times, series, totalChannels, firstChannel, inferredNAP, rowNames, deadChannels } = useMemo(() => {
     // When a band is active we replace the raw signal values with the
     // filtered series values aligned to the raw's per-channel mean offset.
     // The chart structure stays identical so no rebuild is needed when the
     // user toggles the band on/off. NS2-equivalent "filtered view" — full
     // raw + filtered overlay is v0.1 work.
     const raw = v2Data ?? (slice ? extractTimeseriesColumnarFast(slice) : { times: [], series: [] });
-    const total = raw.series.length;
-    // Infer the grid's ML width from the FULL (uncapped) channel set. The
-    // flat-id mapping (ap*nML+ml) used for region lookup must match the
-    // backend's, which is keyed on the whole tensor — deriving nML from only
-    // the visible 32-channel window mislabels regions whenever the viewport
-    // is scrolled past the column that holds the max ML index.
-    let inferredNML = 0;
+    // ADR-0011 Phase 1: when `channelWindow` is set the server already returned
+    // ONLY the visible band, so `raw.series` IS the window — render it directly
+    // and take the real total + start from the window (the fetched count is only
+    // N_VISIBLE, so it can't tell us the total or the offset). Otherwise (grid /
+    // small tensors that fetch everything) keep slicing the full set in-view.
+    // Infer the grid's AP height from the channel keys (the ML-major flat-id
+    // multiplier, ADR-0012). Only grid tensors carry `ap-…-ml-…` keys and those
+    // are NEVER channel-windowed (grid has no `channel` dim → the server ignores
+    // `channels`), so `raw.series` here holds the full grid and the inference
+    // stays correct. Computed BEFORE the masked-channel filter (it needs nAP).
+    let inferredNAP = 0;
     for (const s of raw.series) {
-      const m = /^ap-\d+-ml-(\d+)$/.exec(s.key);
-      if (m) inferredNML = Math.max(inferredNML, Number(m[1]) + 1);
+      const m = /^ap-(\d+)-ml-\d+$/.exec(s.key);
+      if (m) inferredNAP = Math.max(inferredNAP, Number(m[1]) + 1);
     }
+    // Hide masked channels entirely (ADR-0012 mask UX): drop them before
+    // windowing so the remaining traces re-stack. The server already NaNs them;
+    // this removes the empty lane. NS2 `channelOrder`-style.
+    const visible = tsMaskedSet.size > 0
+      ? raw.series.filter((s) => {
+          const fid = seriesKeyFlatId(s.key, inferredNAP);
+          return fid == null || !tsMaskedSet.has(fid);
+        })
+      : raw.series;
+    // Bad channels arrive as all-NaN rows (the loader contract marks them
+    // that way — e.g. a grid whose whole ML=0 column is dead). Skip them in
+    // the DEFAULT paging so the first page shows good channels instead of a
+    // blank panel (D4R round 3 #2); early-exit on the first finite sample so
+    // good rows cost O(1). Agent-picked rows (pairChannels) stay untouched —
+    // an explicit pick of a dead channel should show its empty lane.
+    let deadCount = 0;
+    const alive = visible.filter((s) => {
+      const vals = s.values;
+      for (let i = 0; i < vals.length; i++) {
+        if (Number.isFinite(vals[i])) return true;
+      }
+      deadCount += 1;
+      return false;
+    });
+    // ADR-0011 Phase 1: when `channelWindow` is set the server already returned
+    // ONLY the visible band; otherwise slice to N_VISIBLE in-view.
+    let total = channelWindow ? channelWindow.total : alive.length;
     const maxStart = Math.max(0, total - N_VISIBLE);
-    const start = Math.min(maxStart, Math.max(0, tsFirstChannel));
-    const cap = raw.series.slice(start, start + N_VISIBLE);
+    let start = channelWindow ? channelWindow.start : Math.min(maxStart, Math.max(0, tsFirstChannel));
+    let cap = channelWindow ? alive : alive.slice(start, start + N_VISIBLE);
+    // Pair mode (friction 3): the agent picked exact rows + their order via
+    // PUT /pair/channels. Flat ids resolve through the same key parser the
+    // mask uses, so `ch-N` and grid `ap-…-ml-…` keys both work.
+    if (pairChannels && pairChannels.length > 0) {
+      const byId = new Map<number, (typeof visible)[number]>();
+      for (const s of visible) {
+        const fid = seriesKeyFlatId(s.key, inferredNAP);
+        if (fid != null && !byId.has(fid)) byId.set(fid, s);
+      }
+      let picked = pairChannels
+        .map((id) => byId.get(id))
+        .filter((s): s is (typeof visible)[number] => s !== undefined)
+        .slice(0, PAIR_MAX_ROWS);
+      if (picked.length === 0) {
+        // No flat id resolved (e.g. a grid whose coord VALUES are fractional,
+        // so the `ap-…-ml-…` keys don't parse): treat the agent's ids as
+        // positional indices into the series order instead of dropping all.
+        picked = pairChannels
+          .filter((i) => i >= 0 && i < visible.length)
+          .map((i) => visible[i])
+          .slice(0, PAIR_MAX_ROWS);
+      }
+      // Even spacing (D4R round 4 #5a): the server stacks ALL channels, so a
+      // sparse pick keeps index-sized gaps. Re-stack the chosen rows onto
+      // consecutive slots by removing each row's served offset and applying
+      // its picked-position offset (stack formula: +(count−1−idx)·u).
+      const u = parseRowOffsetUnits(
+        v2Data?.meta?.display_transforms ?? slice?.meta?.display_transforms ?? [],
+      );
+      if (picked.length > 0 && u != null && picked.length !== visible.length) {
+        const N = visible.length;
+        const M = picked.length;
+        picked = picked.map((s, j) => {
+          const i = visible.indexOf(s);
+          const shift = (i - j + M - N) * u;
+          if (!(Math.abs(shift) > 0)) return s;
+          const vals = new Float32Array(s.values.length);
+          for (let k = 0; k < vals.length; k++) vals[k] = s.values[k] + shift;
+          return { ...s, values: vals };
+        });
+      }
+      if (picked.length > 0) {
+        cap = picked;
+        total = visible.length;
+        start = 0;
+      }
+    }
+    // Dataset-provided row names (friction 4): attrs.channel_labels[flat id]
+    // replaces the generic `Ch N` label wherever a label exists.
+    if (channelLabels && channelLabels.length > 0) {
+      cap = cap.map((s) => {
+        const fid = seriesKeyFlatId(s.key, inferredNAP);
+        const lbl = fid != null ? channelLabels[fid] : undefined;
+        return lbl ? { ...s, label: String(lbl) } : s;
+      });
+    }
+    // Per-row display names drawn left of the Y axis: a dataset-provided
+    // label (channel_labels remap above) or a string channel coord. Null for
+    // the generic machine forms — the grouped "0–3" labels then stay.
+    const rowNames = cap.map((s) => {
+      if (/^Ch -?\d+(\.\d+)?$|^\(.*\)$|^Signal$/.test(s.label)) return null;
+      return s.label.startsWith("Ch ") ? s.label.slice(3) : s.label;
+    });
     if (bandActive && v2BandpassData) {
       // Filter is keyed to the same time-window query, so the channel
       // ordering matches. Substitute values, keep keys/labels.
@@ -487,7 +648,9 @@ export function TimeseriesSliceView({
         series: replaced,
         totalChannels: total,
         firstChannel: start,
-        inferredNML,
+        inferredNAP,
+        rowNames,
+        deadChannels: deadCount,
       };
     }
     return {
@@ -495,15 +658,41 @@ export function TimeseriesSliceView({
       series: cap,
       totalChannels: total,
       firstChannel: start,
-      inferredNML,
+      inferredNAP,
+      rowNames,
+      deadChannels: deadCount,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel]);
+  }, [v2Data, slice?.payload, v2BandpassData, bandActive?.[0], bandActive?.[1], tsFirstChannel, channelWindow?.start, channelWindow?.total, tsMaskedSet, pairChannels, channelLabels]);
 
   // Register channel-viewport keyboard shortcuts ( [ / ] ) on the page.
   // Active whenever a timeseries view is mounted (one per workspace).
   useChannelViewportShortcuts({ totalChannels, nVisible: Math.min(N_VISIBLE, series.length) });
   const channelCapActive = totalChannels > series.length;
+
+  // Pair chrome fed to the canvas hooks through refs (the chart outlives
+  // renders): per-row names (friction 4) and the native-display row offset
+  // in data units, parsed from the server's display_transforms provenance —
+  // non-null switches the Y axis to a µV scale bar (friction 2).
+  const rowNamesRef = useRef<(string | null)[]>([]);
+  useEffect(() => { rowNamesRef.current = rowNames; });
+  const nativeOffsetUv = useMemo(() => {
+    const transforms =
+      v2Data?.meta?.display_transforms ?? slice?.meta?.display_transforms ?? [];
+    for (const t of transforms) {
+      const m = /^native_offset\(offset=([-+0-9.eE]+)/.exec(String(t));
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (Number.isFinite(v) && v > 0) return v;
+      }
+    }
+    return null;
+  }, [v2Data?.meta, slice?.meta]);
+  const nativeOffsetRef = useRef<number | null>(null);
+  useEffect(() => {
+    nativeOffsetRef.current = nativeOffsetUv;
+    chartRef.current?.redraw();
+  }, [nativeOffsetUv]);
 
   // G7: derive a per-visible-series region tag from the loaded probe layout.
   // Series keys are either `ch-N` (flat channel tensors) or `ap-A-ml-M`
@@ -513,9 +702,9 @@ export function TimeseriesSliceView({
     if (!probeLayout || probeLayout.electrodes.length === 0) {
       return null;
     }
-    // `inferredNML` comes from the full channel set (see data-pipeline memo)
-    // so flat ids match the backend regardless of viewport scroll position.
-    const resolver = buildRegionResolver(probeLayout, inferredNML);
+    // `inferredNAP` comes from the full channel set (see data-pipeline memo)
+    // so ML-major flat ids match the backend regardless of viewport scroll position.
+    const resolver = buildRegionResolver(probeLayout, inferredNAP);
     if (resolver.isEmpty) return null;
     return series.map((s) => {
       const chMatch = /^ch-(\d+)$/.exec(s.key);
@@ -523,13 +712,14 @@ export function TimeseriesSliceView({
         return resolver.regionByChannel.get(Number(chMatch[1])) ?? null;
       }
       const gridMatch = /^ap-(\d+)-ml-(\d+)$/.exec(s.key);
-      if (gridMatch && inferredNML > 0) {
-        const flat = Number(gridMatch[1]) * inferredNML + Number(gridMatch[2]);
+      if (gridMatch && inferredNAP > 0) {
+        // ML-major flat id = ml*nAP + ap (ADR-0012).
+        const flat = Number(gridMatch[2]) * inferredNAP + Number(gridMatch[1]);
         return resolver.regionByFlatId.get(flat) ?? null;
       }
       return null;
     });
-  }, [probeLayout, series, inferredNML]);
+  }, [probeLayout, series, inferredNAP]);
   const regionTagsRef = useRef<Array<string | null> | null>(regionTags);
   useEffect(() => { regionTagsRef.current = regionTags; });
 
@@ -770,12 +960,40 @@ export function TimeseriesSliceView({
             },
             axes: [
               {
-                label: "Time (s)",
+                // From the CURRENT mode: the toggle effect only fires on mode
+                // changes, so a chart rebuilt mid-session (tensor switch,
+                // structural change) must not revert to the absolute label
+                // while ticks stay event-relative (D4R nit).
+                label: timeAxisModeRef.current === "event" ? "Time from event" : "Time (s)",
                 labelSize: 14,
                 stroke: "#8b949e",
                 ticks: { stroke: "#30363d" },
                 grid: { stroke: "#21262d" },
-                values: (_u: uPlot, vals: number[]) => vals.map((v) => formatRelativeTime(v)),
+                values: (_u: uPlot, vals: number[]) => {
+                  const anchor =
+                    timeAxisModeRef.current === "event" ? selectionTimeRef.current ?? 0 : 0;
+                  return vals.map((v) => formatRelativeTime(v - anchor));
+                },
+                // Snap tick POSITIONS to round values relative to the anchor:
+                // uPlot grids ticks on the absolute scale, so event-relative
+                // ticks otherwise read −5.2 / 94.8 ms instead of 0 / 100 ms
+                // (D4R nit). With anchor 0 this reproduces the default grid.
+                splits: (
+                  _u: uPlot,
+                  _axisIdx: number,
+                  scaleMin: number,
+                  scaleMax: number,
+                  foundIncr: number,
+                ) => {
+                  const anchor =
+                    timeAxisModeRef.current === "event" ? selectionTimeRef.current ?? 0 : 0;
+                  if (!(foundIncr > 0)) return [scaleMin, scaleMax];
+                  const first = Math.ceil((scaleMin - anchor) / foundIncr - 1e-9);
+                  const last = Math.floor((scaleMax - anchor) / foundIncr + 1e-9);
+                  const out: number[] = [];
+                  for (let i = first; i <= last; i++) out.push(anchor + i * foundIncr);
+                  return out;
+                },
               },
               isRaster
                 ? {
@@ -796,6 +1014,13 @@ export function TimeseriesSliceView({
                     stroke: "#8b949e",
                     ticks: { stroke: "#30363d" },
                     grid: { stroke: "#21262d" },
+                    // Native display (pair friction 2): the tick values are
+                    // stacked-offset sums (meaningless) — blank them; the µV
+                    // scale bar drawn in the drawAxes hook replaces them.
+                    values: (_u: uPlot, vals: number[]) =>
+                      nativeOffsetRef.current != null
+                        ? vals.map(() => "")
+                        : vals.map((v) => String(+v.toPrecision(6))),
                   },
             ],
             series: isRaster
@@ -822,10 +1047,93 @@ export function TimeseriesSliceView({
               ],
               drawAxes: [
                 (u) => {
-                  // Draw auto-grouped channel labels to the left of the Y-axis.
-                  // Only shown when >= 8 channels are present; groups are 4 channels each.
+                  // Native display (pair friction 2): stacked-offset ticks are
+                  // blanked (axis `values` above); draw a µV scale bar in the
+                  // bottom-left of the plot area instead.
+                  const offUv = nativeOffsetRef.current;
+                  if (offUv != null) {
+                    // 1-2-5 round-down of ~60% of the per-row offset.
+                    const target = offUv * 0.6;
+                    const pow = Math.pow(10, Math.floor(Math.log10(target)));
+                    const mant = target / pow;
+                    const bar = (mant >= 5 ? 5 : mant >= 2 ? 2 : 1) * pow;
+                    const y0 = u.valToPos(0, "y", true);
+                    const y1 = u.valToPos(bar, "y", true);
+                    const hPx = Math.abs(y0 - y1);
+                    if (Number.isFinite(hPx) && hPx > 4) {
+                      const ctx = u.ctx;
+                      const dpr = window.devicePixelRatio || 1;
+                      const x = u.bbox.left + 12 * dpr;
+                      const yBot = u.bbox.top + u.bbox.height - 10 * dpr;
+                      const yTop = yBot - hPx;
+                      ctx.save();
+                      ctx.strokeStyle = "#e3b341";
+                      ctx.fillStyle = "#e3b341";
+                      ctx.lineWidth = 1.5 * dpr;
+                      ctx.beginPath();
+                      ctx.moveTo(x, yBot);
+                      ctx.lineTo(x, yTop);
+                      ctx.moveTo(x - 3 * dpr, yBot);
+                      ctx.lineTo(x + 3 * dpr, yBot);
+                      ctx.moveTo(x - 3 * dpr, yTop);
+                      ctx.lineTo(x + 3 * dpr, yTop);
+                      ctx.stroke();
+                      ctx.font = `${Math.round(10 * dpr)}px Inter,ui-sans-serif,sans-serif`;
+                      ctx.textAlign = "left";
+                      ctx.textBaseline = "middle";
+                      ctx.fillText(
+                        `${bar >= 1000 ? `${bar / 1000} mV` : `${bar} µV`}`,
+                        x + 6 * dpr,
+                        (yTop + yBot) / 2,
+                      );
+                      ctx.restore();
+                    }
+                  }
                   const offsets = rawDataRef.current?.offsets;
-                  if (!offsets || series.length < 8) return;
+                  if (!offsets) return;
+                  // Per-row names (pair friction 4): when dataset-provided
+                  // names exist (channel_labels / string coords), draw one
+                  // label per row at its stacking offset — unless rows are
+                  // too dense to read, where the grouped fallback stays.
+                  const names = rowNamesRef.current;
+                  const dprN = window.devicePixelRatio || 1;
+                  const rowPitchPx =
+                    offsets.length >= 2
+                      ? Math.abs(u.valToPos(offsets[0], "y", true) - u.valToPos(offsets[1], "y", true))
+                      : Infinity;
+                  if (names.some((n) => n != null) && rowPitchPx >= 9 * dprN) {
+                    const ctx = u.ctx;
+                    ctx.save();
+                    ctx.font = `${Math.round(9 * dprN)}px Inter,ui-sans-serif,sans-serif`;
+                    ctx.textAlign = "right";
+                    ctx.textBaseline = "middle";
+                    ctx.fillStyle = "#8b949e";
+                    const n = Math.min(names.length, offsets.length);
+                    // Fit each name to the axis gutter (right-aligned at
+                    // bbox.left): a long name would otherwise run off the
+                    // canvas' left edge ("ECoG grid mean" → "CoG grid mean").
+                    const maxW = Math.max(12 * dprN, u.bbox.left - 8 * dprN);
+                    for (let i = 0; i < n; i++) {
+                      const name = names[i];
+                      if (name == null) continue;
+                      const y = u.valToPos(offsets[i], "y", true);
+                      if (y < u.bbox.top || y > u.bbox.top + u.bbox.height) continue;
+                      let txt = name;
+                      if (ctx.measureText(txt).width > maxW) {
+                        while (txt.length > 1 && ctx.measureText(`${txt}…`).width > maxW) {
+                          txt = txt.slice(0, -1);
+                        }
+                        txt = `${txt}…`;
+                      }
+                      ctx.fillText(txt, u.bbox.left - 6 * dprN, y);
+                    }
+                    ctx.restore();
+                    return;
+                  }
+                  // Grouped fallback: auto-grouped channel labels to the left
+                  // of the Y-axis. Only shown when >= 8 channels are present;
+                  // groups are 4 channels each.
+                  if (series.length < 8) return;
                   const GROUP_SIZE = 4;
                   const nGroups = Math.ceil(series.length / GROUP_SIZE);
                   const ctx = u.ctx;
@@ -1094,6 +1402,35 @@ export function TimeseriesSliceView({
       // — so external window changes (event nav) wouldn't move the x-axis. See
       // the live-debug finding in the handoff. batch() forces the commit.
       if (range) chart.batch(() => chart.setScale("x", { min: range[0], max: range[1] }));
+      // Y: setData(…, false) keeps the previous y-range. After a tensor switch
+      // whose series structure is identical (same probe → same keys/labels)
+      // the chart is NOT recreated, so the old tensor's span would cut off the
+      // top rows (D4R: first visible row "+60 µm" after ses-14 → ses-13).
+      // Re-fit Y when the new data materially over- or under-fills the current
+      // range — but never while the user holds a Y-zoom lock, and not for the
+      // small per-window min/max drift of an ordinary pan (no breathing).
+      if (!yLockedRef.current) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let s = 1; s < data.length; s++) {
+          const arr = data[s] as Float32Array;
+          for (let i = 0; i < arr.length; i++) {
+            const v = arr[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+          }
+        }
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          const span = hi - lo;
+          const curMin = chart.scales.y?.min;
+          const curMax = chart.scales.y?.max;
+          const stale =
+            curMin == null || curMax == null ||
+            lo < curMin - 0.05 * span || hi > curMax + 0.05 * span ||
+            curMax - curMin > 1.6 * span;
+          if (stale) chart.batch(() => chart.setScale("y", { min: lo, max: hi }));
+        }
+      }
     });
     reconcileChartSize();
     chart.redraw();
@@ -1193,15 +1530,33 @@ export function TimeseriesSliceView({
   const displayTransforms = v2Data?.meta?.display_transforms ?? slice?.meta?.display_transforms ?? [];
   const procStatus = v2Data?.meta?.processing ?? slice?.meta?.processing;
   const fidelityNotices: string[] = [];
-  if (channelCapActive) {
+  if (pairChannels && pairChannels.length > 0) {
+    fidelityNotices.push(`showing ${series.length} agent-selected of ${totalChannels} channels`);
+  } else if (channelCapActive) {
     fidelityNotices.push(`showing ${series.length} of ${totalChannels} channels (row-major order)`);
   }
+  if (deadChannels > 0) {
+    fidelityNotices.push(`${deadChannels} dead (all-NaN) channels hidden`);
+  }
   if (displayTransforms.length > 0) {
-    fidelityNotices.push(`server display: ${displayTransforms.join(", ")} — Y axis is not in native units`);
+    const nativeDisplay = displayTransforms.some((t) => String(t).startsWith("native_offset"));
+    fidelityNotices.push(
+      nativeDisplay
+        ? `server display: ${displayTransforms.join(", ")} — native units, stacked offset`
+        : `server display: ${displayTransforms.join(", ")} — Y axis is not in native units`,
+    );
   }
   if (procStatus?.requested && !procStatus.applied) {
     fidelityNotices.push(`processing failed — rendering raw data: ${procStatus.error ?? "unknown error"}`);
   }
+  // Friction 6 (pair round 2): always-on rate/units chip derived from the
+  // DECODED slice — a decimated or unit-less display must say so on screen.
+  const fidelityChip = describeSliceFidelity(
+    times,
+    v2Data?.meta?.attrs?.["fs"],
+    v2Data?.meta?.units ?? slice?.meta?.units,
+  );
+  if (fidelityChip) fidelityNotices.push(fidelityChip);
 
   return (
     <div ref={rootRef} style={{ position: "relative", height: "100%", display: "flex", flexDirection: "column" }}>
@@ -1257,6 +1612,45 @@ export function TimeseriesSliceView({
           ))}
         </div>
       )}
+      {/* Event-stream legend: a wrap strip ABOVE the plot, not an overlay —
+          it used to float over the traces' top-right and ellipsize long
+          stream names (D4R nit, 2026-12-02). Full names, no occlusion. */}
+      {eventsByStream && eventsByStream.size > 0 && streamColors && (
+        <div
+          className="ts-event-legend"
+          aria-label="Event stream legend"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "2px 12px",
+            padding: "2px 8px",
+            fontSize: 10,
+            lineHeight: "14px",
+            color: "#c9d1d9",
+            flex: "0 0 auto",
+          }}
+        >
+          {Array.from(eventsByStream.keys()).map((name) => (
+            <span
+              key={name}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              title={name}
+            >
+              <span
+                style={{
+                  width: 9,
+                  height: 9,
+                  borderRadius: 2,
+                  background: streamColors.get(name) ?? "#ffb432",
+                  flex: "0 0 auto",
+                }}
+              />
+              <span style={{ whiteSpace: "nowrap" }}>{name}</span>
+            </span>
+          ))}
+        </div>
+      )}
       <div
         className="uplot-crosshair-host"
         style={{ position: "relative", flex: 1, minHeight: 0 }}
@@ -1272,50 +1666,39 @@ export function TimeseriesSliceView({
             <CrosshairOverlay tLo={timeWindow[0]} tHi={timeWindow[1]} />,
             overEl,
           )}
+        {/* Mask mode: an overlay over the plot intercepts clicks (suppressing
+            pan/cursor gestures) and masks the channel whose stacked offset is
+            nearest the click — uPlot's own posToVal, so it's scale/order-robust.
+            Masking removes the trace (re-stacks); un-mask from the sidebar map. */}
+        {overEl && maskingMode &&
+          createPortal(
+            <div
+              className="ts-mask-overlay"
+              title="Mask mode: click a trace to mask that channel"
+              style={{ position: "absolute", inset: 0, cursor: "crosshair", zIndex: 6 }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                const chart = chartRef.current;
+                const raw = rawDataRef.current;
+                if (!chart || !raw || !tsMaskTensor || raw.offsets.length === 0) return;
+                const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+                const yVal = chart.posToVal(e.clientY - rect.top, "y");
+                let best = -1;
+                let bestD = Infinity;
+                for (let i = 0; i < raw.offsets.length; i++) {
+                  const d = Math.abs(raw.offsets[i] - yVal);
+                  if (d < bestD) { bestD = d; best = i; }
+                }
+                const key = best >= 0 ? series[best]?.key : undefined;
+                const fid = key != null ? seriesKeyFlatId(key, inferredNAP) : null;
+                if (fid != null) tsToggleId(tsMaskTensor, fid);
+              }}
+            />,
+            overEl,
+          )}
         {isRaster && rasterRange && (
           <ColorScaleOverlay colormap="viridis" min={rasterRange[0]} max={rasterRange[1]} label="amp" />
-        )}
-        {selection && <CoordReadout text={fmtTime(selection.time)} />}
-        {eventsByStream && eventsByStream.size > 0 && streamColors && (
-          <div
-            className="ts-event-legend"
-            aria-label="Event stream legend"
-            style={{
-              position: "absolute",
-              top: 4,
-              right: 6,
-              display: "flex",
-              flexDirection: "column",
-              gap: 2,
-              padding: "3px 6px",
-              borderRadius: 4,
-              background: "rgba(13,17,23,0.66)",
-              pointerEvents: "none",
-              fontSize: 10,
-              maxWidth: 180,
-            }}
-          >
-            {Array.from(eventsByStream.keys()).map((name) => (
-              <span
-                key={name}
-                style={{ display: "flex", alignItems: "center", gap: 5, color: "#c9d1d9" }}
-                title={name}
-              >
-                <span
-                  style={{
-                    width: 9,
-                    height: 9,
-                    borderRadius: 2,
-                    background: streamColors.get(name) ?? "#ffb432",
-                    flex: "0 0 auto",
-                  }}
-                />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {name}
-                </span>
-              </span>
-            ))}
-          </div>
         )}
       </div>
       {dataRange && timeWindow && selection && (

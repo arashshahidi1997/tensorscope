@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   eventTimeRange,
+  computeChannelWindow,
   useProcessingQuery,
   useSetProcessing,
   PSD_EVENT_LOCK_MARGIN_S,
@@ -30,7 +31,9 @@ import { resolveBand, useAppStore } from "../../store/appStore";
 import { useViewportStore } from "../../store/viewportStore";
 import { useLayoutStore } from "../../store/layoutStore";
 import { useTimeNavigation } from "./useTimeNavigation";
+import { useSignalPlayback } from "./useSignalPlayback";
 import { resolveTensorForSlot, useWorkspaceData } from "./useWorkspaceData";
+import { useSelectionStore } from "../../store/selectionStore";
 import { getAvailableViews, getOrthoPair, viewRegistry } from "../../registry/viewRegistry";
 import { layoutViewIds } from "./viewGridLayout";
 import { EventAverageView } from "./EventAverageView";
@@ -50,7 +53,7 @@ import { SpatialEventView } from "./SpatialEventView";
 import { SpectrogramView } from "./SpectrogramView";
 // PSDHeatmapView retired in the v2 cutover — psd_heatmap renders via the
 // encoding-driven HeatmapView (extractHeatmapNDV2) instead.
-import { TimeseriesSliceView } from "./TimeseriesSliceView";
+import { TimeseriesSliceView, N_VISIBLE } from "./TimeseriesSliceView";
 import { OrthoSlicerView } from "./OrthoSlicerView";
 import { TensorChooser } from "./TensorChooser";
 import { TensorOverview } from "./TensorOverview";
@@ -58,6 +61,11 @@ import { ViewGrid } from "./ViewGrid";
 import { ProcessingPanel } from "../controls/ProcessingPanel";
 
 const PSD_LIVE_EXPANSION = ["psd_heatmap", "psd_curve", "psd_spatial"];
+
+/** Views that keep a default grid slot but are OFF until toggled on (heavier /
+ *  rarely needed). `event_average` builds event-locked epochs over the full
+ *  tensor on mount — costly and seldom used mid-navigation, so it's opt-in. */
+const OPT_IN_VIEWS = new Set<string>(["event_average"]);
 
 /**
  * Replace server's "psd_live" with the frontend sub-view IDs.
@@ -219,6 +227,17 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   // (activeViews non-empty) we respect that explicit set instead.
   const gridSlotViews = layoutViewIds(gridLayout);
   const multiProbeLayout = gridLayout === "probe_lanes";
+  // A view explicitly listed by the agent/user whose SLOT is routed at a
+  // different tensor is available when THAT tensor supports it — e.g. in
+  // probe_lanes with the active tensor a (time, channel) pair, spatial_map
+  // routed at the ecog grid must still show (D4R round 5 #1). The data and
+  // electrodes queries already follow the routed tensor.
+  const routedSupports = (viewId: string): boolean => {
+    const routed = panelTensorOverrides[viewId];
+    if (!routed || routed === selectedTensor) return false;
+    const summary = stateQuery.data?.tensors.find((t) => t.name === routed);
+    return summary ? getAvailableViews(summary).some((d) => d.id === viewId) : false;
+  };
   const effectiveActiveViews =
     activeViews.length === 0
       ? multiProbeLayout
@@ -226,8 +245,13 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         // supports depth_map even though the global ecog tensor doesn't), so
         // don't gate the slotted views by the global tensor's availability.
         ? Array.from(gridSlotViews)
-        : availableViews.filter((v) => gridSlotViews.has(v))
-      : activeViews.filter((v) => availableViews.includes(v));
+        // OPT_IN_VIEWS keep their grid slot but are OFF until the user toggles
+        // them on — event_average builds event-locked epochs over the FULL
+        // tensor (costly, rarely needed mid-navigation), so don't fetch it by
+        // default. Toggling it via the view pills adds it to `activeViews`,
+        // which takes the explicit branch below and renders it in its slot.
+        : availableViews.filter((v) => gridSlotViews.has(v) && !OPT_IN_VIEWS.has(v))
+      : activeViews.filter((v) => availableViews.includes(v) || routedSupports(v));
   const hasTimeseries = effectiveActiveViews.includes("timeseries");
   const hasSpatial = effectiveActiveViews.includes("spatial_map");
   const hasDepthMap = effectiveActiveViews.includes("depth_map");
@@ -245,15 +269,46 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   );
   const hasSpectrogramLive = effectiveActiveViews.includes("spectrogram_live");
   const hasEventAverage = effectiveActiveViews.includes("event_average");
-  // Multi-probe duplicate lanes (Track C2/C3) are only live in the probe-lanes layout.
-  const hasTimeseriesNpx = multiProbeLayout;
-  const hasSpectrogramNpx = multiProbeLayout;
+  // Multi-probe duplicate lanes (Track C2/C3) are only live in the probe-lanes
+  // layout. With an EXPLICIT view list (agent set_views / user toggles), a
+  // lane shows only when its slot id is listed — so an agent can run two
+  // timeseries lanes without the spectrogram row (D4R round 4 #2/#3).
+  const hasTimeseriesNpx =
+    multiProbeLayout && (activeViews.length === 0 || activeViews.includes("timeseries_npx"));
+  const hasSpectrogramNpx =
+    multiProbeLayout && (activeViews.length === 0 || activeViews.includes("spectrogram_npx"));
 
   // Detect if the active tensor supports ortho-slicing (4D: time, freq, AP, ML)
   const tensorDims = tensorQuery.data?.dims ?? activeTensorSummary?.dims ?? [];
   const orthoPair = getOrthoPair(tensorDims);
 
   const timeCoord = tensorQuery.data?.coords.find((c) => c.name === "time");
+
+  // Dataset-provided per-channel row names (pair friction 4): the server's
+  // tensor meta now carries JSON-coerced attrs; `channel_labels` (list of
+  // strings indexed by flat channel id) replaces the generic `Ch N` labels.
+  const channelLabels = useMemo(() => {
+    const raw = tensorQuery.data?.attrs?.["channel_labels"];
+    return Array.isArray(raw) ? raw.map((v) => String(v)) : null;
+  }, [tensorQuery.data]);
+
+  // ADR-0011 Phase 1 channel-window: DISABLED. Windowing the FETCH to the visible
+  // 16 channels turned instant client-side channel scroll ([ / ]) into a per-scroll
+  // server refetch — a regression (the full set used to be fetched once and sliced
+  // client-side). The server primitive + helper + tests stay; the proper re-enable
+  // is channel OVERSCAN (fetch a wider band, slice the visible 16 client-side).
+  // See docs/design/timeseries-perf-plan.md.
+  const CHANNEL_WINDOW_ENABLED = false;
+  const tsFirstChannel = useAppStore((s) => s.tsFirstChannel);
+  const tsChannelCount =
+    tensorQuery.data?.coords.find((c) => c.name === "channel")?.length ?? null;
+  const channelWindow = useMemo(
+    () =>
+      CHANNEL_WINDOW_ENABLED
+        ? computeChannelWindow(tsChannelCount, tsFirstChannel, N_VISIBLE)
+        : null,
+    [tsChannelCount, tsFirstChannel],
+  );
 
   // Time / cursor navigation controller — owns the live window, the debounced +
   // data-bounds-clamped fetch window, the memoised selection draft, and the
@@ -272,6 +327,17 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     selectedEventId,
     selectedStreamName,
   } = useTimeNavigation(timeCoord);
+
+  // Spacebar plays the recording: the cursor advances in real time and the
+  // window pages forward to follow it. Bounds are the full time extent.
+  const playbackBounds = useMemo<[number, number] | null>(
+    () =>
+      typeof timeCoord?.min === "number" && typeof timeCoord?.max === "number"
+        ? [timeCoord.min, timeCoord.max]
+        : null,
+    [timeCoord?.min, timeCoord?.max],
+  );
+  useSignalPlayback(playbackBounds);
 
   // G8: PSD-lock-to-event derivation.
   //
@@ -344,6 +410,12 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   // falls back to a sensible constant in that gap.
   const timeseriesPixelWidth = useViewportStore((s) => s.timeseriesWidthPx) ?? undefined;
 
+  // Inspect-event mode (additive): when on, the timeseries fetch uses a
+  // full-resolution `downsample:"none"` request over the (tight) visible window
+  // so a detected event shows individual oscillation cycles. Off = unchanged
+  // decimated LOD navigation.
+  const inspectMode = useSelectionStore((s) => s.inspectMode);
+
   // Per-view data layer — every slice query (v2 + the not-yet-migrated v1
   // views), the brainstate metadata/intervals fetch, the sticky "last good
   // slice" pins, and the derived per-view status maps. See ./useWorkspaceData.
@@ -354,8 +426,10 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     v2SpectrogramNpxData,
     v2NavigatorData,
     v2BandpassData,
+    v2BandpassNpxData,
     v2SpatialData,
     v2ScatterValues,
+    spatialValueRange,
     electrodes,
     spatialGeometry,
     v2PsdLiveData,
@@ -400,6 +474,8 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     activeBand,
     timeseriesPixelWidth,
     depthCsd,
+    channelWindow,
+    inspectMode,
   });
 
   // Decoded raster (channel×time) for the timeseries panel's raster display
@@ -414,7 +490,10 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   // PSD-lock-to-event derivation that consumes them); only the derived
   // colour map + first-stream helper hang off them here.
   const firstEventStream = eventStreamsList[0] ?? null;
-  const streamColorsMap = useMemo(() => buildStreamColorMap(pinnedStreams), [pinnedStreams]);
+  const streamColorsMap = useMemo(
+    () => buildStreamColorMap(pinnedStreams, eventStreamsList),
+    [pinnedStreams, eventStreamsList],
+  );
 
   const coincidentTimes = useMemo<number[]>(() => {
     if (pinnedStreams.length < 2) return [];
@@ -513,6 +592,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
       <TimeseriesSliceView
         v2Data={v2TimeseriesData}
         v2BandpassData={v2BandpassData}
+        channelWindow={channelWindow}
         bandPreset={bandPreset}
         bandActive={activeBand}
         focusChannel={focusChannel}
@@ -528,6 +608,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         timeWindow={timeWindow}
         dataRange={dataRange}
         rasterData={rasterData}
+        channelLabels={channelLabels}
       />
     ) : (
       <div className="placeholder">Loading…</div>
@@ -554,6 +635,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     viewElements["spatial_map"] = v2SpatialData ? (
       <SpatialMapComponent
         v2Cells={v2SpatialData}
+        valueRange={spatialValueRange}
         selection={selectionDraft}
         tensorName={tensorForSlot("spatial_map")}
         onSelectCell={(ap, ml) => {
@@ -637,6 +719,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
           selection={selectionDraft}
           onSelectTime={(t) => onCommitSelection({ ...selectionDraft, time: t })}
           onSelectFreq={handleSelectFreq}
+          onSelectTimeFreq={(t, f) => onCommitSelection({ ...selectionDraft, time: t, freq: f })}
           onTimeWindowChange={setTimeWindow}
           timeWindow={timeWindow}
         />
@@ -656,6 +739,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         selection={selectionDraft}
         onSelectTime={(t) => onCommitSelection({ ...selectionDraft, time: t })}
         onSelectFreq={handleSelectFreq}
+        onSelectTimeFreq={(t, f) => onCommitSelection({ ...selectionDraft, time: t, freq: f })}
         onTimeWindowChange={setTimeWindow}
         timeWindow={timeWindow}
       />
@@ -682,6 +766,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     viewElements["timeseries_npx"] = v2TimeseriesNpxData ? (
       <TimeseriesSliceView
         v2Data={v2TimeseriesNpxData}
+        v2BandpassData={v2BandpassNpxData}
         bandPreset={bandPreset}
         bandActive={activeBand}
         focusChannel={null}
@@ -805,6 +890,11 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
       <EventAverageView
         tensorName={selectedTensor}
         eventStreams={stateQuery.data?.events ?? []}
+        tensorTimeRange={
+          typeof timeCoord?.min === "number" && typeof timeCoord?.max === "number"
+            ? [timeCoord.min, timeCoord.max]
+            : null
+        }
       />
     );
   }
@@ -934,6 +1024,10 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
         availableViews={availableViews}
         globalTensor={activeTensorName ?? ""}
         tensorNames={(stateQuery.data?.tensors ?? []).map((t) => t.name)}
+        selection={selectionDraft}
+        tensorDimsByName={Object.fromEntries(
+          (stateQuery.data?.tensors ?? []).map((t) => [t.name, t.dims]),
+        )}
       />
     </div>
   );

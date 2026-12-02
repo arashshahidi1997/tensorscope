@@ -134,6 +134,14 @@ export function NavigatorView({
     // setTimeWindow with the full data range and reset whatever window the user had.
     // Set to true after the rAF so user drag-to-zoom still publishes normally.
     let initialized = false;
+    // uPlot defers scale commits (they land on the next rAF/microtask), so a
+    // boolean set-and-reset around a programmatic setSize/setScale never covers
+    // the hook invocation. Instead each programmatic call opens a short
+    // suppression window; the setScale hook drops publishes inside it. User
+    // drags can't land within 120 ms of a programmatic resize, so genuine
+    // window changes still publish (pair friction 1).
+    let suppressUntil = 0;
+    const suppressPublishes = () => { suppressUntil = performance.now() + 120; };
 
     const chart = new uPlot(
       {
@@ -164,6 +172,13 @@ export function NavigatorView({
               // restore the user's current zoom, not just the full extent.
               xRangeRef.current = [min, max];
               if (!initialized) return; // don't publish a window during creation
+              // Programmatic re-assertions (assertXRange after a setSize) must
+              // NOT publish either: the navigator's own x-scale is the FULL
+              // session, so publishing it stomps the detail window with a
+              // full-extent range on every panel-layout settle — the "pair
+              // viewport ignored / window snaps to 60 s" bug (pair friction 1).
+              // Only genuine user drags (outside the suppression window) publish.
+              if (performance.now() < suppressUntil) return;
               onWindowRef.current?.([min, max]);
             },
           ],
@@ -205,7 +220,10 @@ export function NavigatorView({
     // AUTOSCALE → [null,null] and would otherwise re-blank the strip.
     const assertXRange = () => {
       const r = xRangeRef.current;
-      if (r && chartRef.current) chartRef.current.setScale("x", { min: r[0], max: r[1] });
+      if (r && chartRef.current) {
+        suppressPublishes();
+        chartRef.current.setScale("x", { min: r[0], max: r[1] });
+      }
     };
     xRangeRef.current = [times[0], times[times.length - 1]];
     assertXRange();
@@ -218,10 +236,15 @@ export function NavigatorView({
       const w = Math.round(cr.width);
       const h = Math.max(40, Math.round(cr.height));
       if (w && (w !== chartRef.current.width || h !== chartRef.current.height)) {
+        // setSize re-ranges x from the data (full session) and fires the
+        // setScale hook (deferred) — a programmatic change that must not
+        // publish as a user window (pair friction 1).
+        suppressPublishes();
         chartRef.current.setSize({ width: w, height: h });
       }
-      // setSize nulls the x range (AUTOSCALE) — re-assert it in the same tick so
-      // the re-assertion wins the pendScales race and the strip stays painted.
+      // setSize re-stages the x range — re-assert the remembered zoom in the
+      // same tick so the re-assertion wins the pendScales race and the strip
+      // stays painted.
       assertXRange();
     });
     ro.observe(el);
@@ -233,6 +256,7 @@ export function NavigatorView({
       if (chartRef.current) {
         const { width, height } = measure();
         if (width && (width !== chartRef.current.width || height !== chartRef.current.height)) {
+          suppressPublishes();
           chartRef.current.setSize({ width, height });
         }
         assertXRange();

@@ -39,6 +39,13 @@ export type SpatialRenderOptions = {
    */
   maskedIds?: Set<number>;
   /**
+   * When true (default), masked cells are drawn with a neutral fill + hatch so
+   * they're visible for ticking/un-ticking in mask mode. When false, masked
+   * cells render transparent ("hidden entirely", ADR-0012 mask UX) since the
+   * server already NaNs them. Set false outside mask mode.
+   */
+  maskMode?: boolean;
+  /**
    * Audit A2: matplotlib-style colormap. "jet" (the user's request) renders
    * the classic blue→cyan→green→yellow→red ramp; "viridis"/"inferno"/
    * "cividis" are perceptually-uniform alternatives. Falls back to the
@@ -69,7 +76,7 @@ export type SpatialRenderOptions = {
    */
   squareCells?: boolean;
   /**
-   * G7: per-cell region annotation. Keyed by flat id (apIdx * nML + mlIdx).
+   * G7: per-cell region annotation. Keyed by ML-major flat id (mlIdx * nAP + apIdx, ADR-0012).
    * When present, the renderer draws a small region-coloured corner tab on
    * each annotated cell. Cells without an entry render unchanged.
    */

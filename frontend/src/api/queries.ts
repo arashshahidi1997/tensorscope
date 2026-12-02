@@ -21,7 +21,13 @@ import { api } from "./client";
 import type { BrainstateIntervalDTO, BrainstateMetaDTO, CoordSummary, ElectrodeLayoutDTO, EventAverageParamsDTO, EventRecordDTO, MaskStateDTO, ProbeLayoutDTO, ProcessingParamsDTO, ScalarSeriesDTO, SelectionDTO, TensorSliceRequestDTO, TrackMetaDTO } from "./types";
 import type { WorkspaceDAGDTO } from "../types/dag";
 import type { ColumnarTimeseries, PSDAvgData, SpatialCell, Spectrogram } from "./arrow";
-import { decodeLabeledTensor, type LabeledTensor, type PSDLiveDecoded } from "./v2-arrow";
+import {
+  decodeLabeledTensor,
+  extractChannelFramesV2,
+  extractSpatialFramesV2,
+  type LabeledTensor,
+  type PSDLiveDecoded,
+} from "./v2-arrow";
 import { getArrowWorkerPool } from "./workerPool";
 
 export function useStateQuery() {
@@ -336,6 +342,57 @@ export function useV2ChannelFrameQuery(
   });
 }
 
+/** Decoded spatial-playback cube — grid (AP×ML cells) or planar (channel values). */
+export type SpatialMovieData =
+  | {
+      kind: "grid";
+      frames: { time: number; cells: SpatialCell[] }[];
+      nAP: number;
+      nML: number;
+      min: number;
+      max: number;
+    }
+  | {
+      kind: "planar";
+      frames: { time: number; values: number[] }[];
+      nCh: number;
+      min: number;
+      max: number;
+    };
+
+/**
+ * Spatial-playback cube: N evenly-spaced spatial frames over the visible window
+ * in ONE round-trip (`propagation_movie`), so playback indexes frames per
+ * cursor tick with zero per-frame network — the propagation-movie model
+ * (NeuroScope2 buffer-reuse / Open Ephys sweep). Keyed on (tensor, window) only
+ * — NOT the cursor — so a moving playhead never re-keys it; it refetches only
+ * when the window pages. `selection.time` is pinned to the window start (the
+ * movie view ignores it). Decodes to grid cells or planar channel values per
+ * geometry.
+ */
+export function useV2SpatialMovieQuery(
+  name: string | null,
+  window: [number, number] | null,
+  selection: SelectionDTO,
+  planar: boolean,
+  enabled: boolean,
+) {
+  return useQuery<SpatialMovieData>({
+    queryKey: ["spatial-movie", name, window?.[0] ?? null, window?.[1] ?? null, planar],
+    queryFn: async ({ signal }) => {
+      const req = makePropagationMovieRequest({ ...selection, time: window![0] }, window!);
+      const buf = await api.getTensorSliceV2(name!, req, signal);
+      const decoded = decodeLabeledTensor(buf);
+      return planar
+        ? { kind: "planar", ...extractChannelFramesV2(decoded) }
+        : { kind: "grid", ...extractSpatialFramesV2(decoded) };
+    },
+    enabled: Boolean(enabled && name && window),
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
+}
+
 export function useBrainstateMetaQuery() {
   return useQuery<BrainstateMetaDTO>({
     queryKey: ["brainstate-meta"],
@@ -459,8 +516,16 @@ export function clampWindow(
   const hi = typeof timeCoord?.max === "number" ? timeCoord.max : Infinity;
   const clo = Math.max(window[0], lo);
   const chi = Math.min(window[1], hi);
-  // If the window is entirely outside the data range, fall back to data bounds.
-  return clo < chi ? [clo, chi] : [lo === -Infinity ? window[0] : lo, hi === Infinity ? window[1] : hi];
+  if (clo < chi) return [clo, chi];
+  if (lo === -Infinity || hi === Infinity) return window;
+  // Entirely outside the data range — the old tensor's window right after an
+  // agent/tab tensor switch (disjoint multi-session recordings). Clamp a
+  // window-WIDTH slice to the nearest edge instead of falling back to the
+  // WHOLE data range: the full-range fetch painted ~10 pts/s polyline traces
+  // in the 1.5 s viewport until the fine refetch landed, and on a long
+  // recording it is also needlessly expensive (D4R live bug, 2026-12-01).
+  const width = Math.min(Math.max(window[1] - window[0], 1e-9), hi - lo);
+  return window[1] <= lo ? [lo, lo + width] : [hi - width, hi];
 }
 
 /**
@@ -490,6 +555,17 @@ export function timeseriesPointBudget(pixelWidth?: number): number {
   const bucket = Math.ceil(px / WIDTH_QUANTUM_PX) * WIDTH_QUANTUM_PX;
   const budget = bucket * SAMPLES_PER_PX;
   return Math.min(MAX_POINT_BUDGET, Math.max(MIN_POINT_BUDGET, budget));
+}
+
+/** Native sampling rate estimated from a time coord summary, or null. */
+export function coordNativeFs(
+  timeCoord?: { length: number; min: number | string | null; max: number | string | null } | null,
+): number | null {
+  if (!timeCoord || timeCoord.length < 2) return null;
+  const { min, max } = timeCoord;
+  if (typeof min !== "number" || typeof max !== "number" || !(max > min)) return null;
+  const fs = (timeCoord.length - 1) / (max - min);
+  return Number.isFinite(fs) && fs > 0 ? fs : null;
 }
 
 /**
@@ -530,6 +606,27 @@ export function snapWindowToLodTiles(window: [number, number]): [number, number]
 }
 
 /**
+ * Channel-window the timeseries fetch (ADR-0011 Phase 1). The view draws only
+ * `nVisible` channels but the server historically shipped all of them; this
+ * derives the visible `[start … start+nVisible)` band so the request can carry
+ * `channels` and the server slices + decimates only those. Returns `null` when
+ * windowing is pointless (no/unknown channel count, or the tensor has ≤ nVisible
+ * channels) — the caller then fetches the whole (small) channel set unchanged.
+ * `start` is clamped to `[0, total − nVisible]` so the band is always full and
+ * in-range even if the stored scroll offset is stale.
+ */
+export function computeChannelWindow(
+  totalChannels: number | null | undefined,
+  firstChannel: number,
+  nVisible: number,
+): { start: number; total: number; channels: number[] } | null {
+  if (typeof totalChannels !== "number" || totalChannels <= nVisible) return null;
+  const start = Math.min(Math.max(0, Math.floor(firstChannel)), totalChannels - nVisible);
+  const channels = Array.from({ length: nVisible }, (_, i) => start + i);
+  return { start, total: totalChannels, channels };
+}
+
+/**
  * Build a slice request for a given view type.
  *
  * This function encodes the per-view pixel budgets (`max_points`) and default
@@ -546,6 +643,7 @@ export function makeDefaultSliceRequest(
   selection: SelectionDTO,
   timeWindow: [number, number] = [Math.max(0, selection.time - 1), selection.time + 1],
   pixelWidth?: number,
+  nativeFs?: number | null,
 ): TensorSliceRequestDTO {
   switch (viewType) {
     case "spatial_map":
@@ -605,7 +703,19 @@ export function makeDefaultSliceRequest(
       // LOD-aware (P6): point budget scales with the viewport pixel width and
       // the window is snapped to the LOD-tile grid, so a sub-tile pan reuses
       // the same key (cache hit against the server LOD ladder, P2).
+      //
+      // Ripple-band fidelity (D4R round 3 #1): the pixel budget alone caps a
+      // ~10 s overscan buffer near ~200 Hz, which erases 120–250 Hz ripples
+      // even as a min/max envelope. Whenever the snapped window's FULL-RATE
+      // sample count fits the hard cap (16384 ≈ 13 s @ 1250 Hz), raise the
+      // budget to it so short review windows are served at native rate; wider
+      // windows keep the envelope.
       const snapped = snapWindowToLodTiles(timeWindow);
+      let budget = timeseriesPointBudget(pixelWidth);
+      if (typeof nativeFs === "number" && Number.isFinite(nativeFs) && nativeFs > 0) {
+        const nativeSamples = Math.ceil((snapped[1] - snapped[0]) * nativeFs) + 1;
+        if (nativeSamples <= MAX_POINT_BUDGET) budget = Math.max(budget, nativeSamples);
+      }
       return {
         view_type: viewType,
         // Pin time to the (snapped) window start — same window-bound invariant
@@ -614,7 +724,7 @@ export function makeDefaultSliceRequest(
         // stable under both cursor moves and sub-tile pans.
         selection: { ...selection, time: snapped[0] },
         time_range: snapped,
-        max_points: timeseriesPointBudget(pixelWidth),
+        max_points: budget,
         downsample: "minmax",
       };
     }

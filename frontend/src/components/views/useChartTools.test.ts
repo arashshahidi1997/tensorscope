@@ -19,10 +19,12 @@ function makeChartStub(initMin = 0, initMax = 10): uPlot {
 }
 
 describe("useChartTools", () => {
-  it("initialises with zoom tool, wheel zoom on, and fit y-mode", () => {
+  it("initialises with pan as the primary drag tool, wheel zoom on, and fit y-mode", () => {
     const chartRef = { current: null as uPlot | null };
     const { result } = renderHook(() => useChartTools(chartRef));
-    expect(result.current.activeTool).toBe("zoom");
+    // Plain drag pans by default; box-zoom is always available on Shift+drag
+    // (non-modal gesture model — see attachGestures / gestureStore).
+    expect(result.current.activeTool).toBe("pan");
     expect(result.current.wheelZoom).toBe(true);
     // Default is "fit" (scale once, then hold) so amplitude is comparable
     // across navigation — see fix #2.

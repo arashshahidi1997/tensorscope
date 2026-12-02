@@ -100,6 +100,41 @@ code, pre, .topbar-chip, .meta-row, .val, .coord-row {
   color: var(--muted);
 }
 
+/* Button-variant chip (e.g. the topbar Mask-mode toggle). */
+button.topbar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 78%, transparent);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+button.topbar-chip:hover { color: var(--text); }
+button.topbar-chip.active {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* Spatial-map row/col mask blobs (mask mode). Filled when the whole row/col is
+   masked; click toggles the row/col. */
+.mask-blob {
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  background: color-mix(in srgb, var(--bg) 50%, transparent);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  padding: 0;
+  cursor: pointer;
+}
+.mask-blob:hover { background: var(--accent-soft); }
+.mask-blob.masked { background: var(--accent); }
+
 .icon-button {
   width: 30px;
   height: 30px;
@@ -561,10 +596,24 @@ code, pre, .topbar-chip, .meta-row, .val, .coord-row {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 4px;
+  /* The floating toolbar covers the last ~1 s of traces (D4R round 3 nit):
+   * keep it chromeless and faded while the pointer is elsewhere so the data
+   * stays readable beneath; hover/focus restores the full panel (background,
+   * border, blur). The blur must live only in the hover state — a blurred
+   * backdrop smears the traces even at low element opacity. */
+  background: transparent;
+  opacity: 0.35;
+  transition: opacity 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.ts-toolbar:hover,
+.ts-toolbar:focus-within {
+  opacity: 1;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border-color: var(--border);
   backdrop-filter: blur(4px);
 }
 
@@ -1578,6 +1627,7 @@ code, pre, .topbar-chip, .meta-row, .val, .coord-row {
 }
 
 .view-panel-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;

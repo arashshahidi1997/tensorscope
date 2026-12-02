@@ -1,0 +1,25 @@
+# Manager config: the machine keys the project-manager helpers (incoming.py, round.py, procs.py) read.
+# The prose half of the adapter is the skill named in adapter_skill.
+# Check what is in use with:  python3 .claude/skills/project-manager/round.py config
+prefix: "tscope-"                        # session titles start with it; the standing manager is "tscope-manager"
+adapter_skill: tscope-manager
+incoming:                                # notes other projects drop into this repo
+  dirs: [docs/log/issue, docs/log/idea]
+  title_prefix: "[from "                 # a note titled "[from <project>] …" is incoming
+  body_markers: ["### Source context:"]
+  open_statuses: [open]
+  cited_by:
+    globs: ["docs/**/*.md"]
+    git_log: true
+handoffs:
+  dir: docs/log/handoff                  # notio handoff notes: handoff-<user>-YYYYMMDD-HHMMSS-<id>.md
+board:
+  path: .scratch/tscope-manager-board.md # gitignored; `round.py board` rewrites it
+units:                                   # group paths so two sessions in one unit show as a collision
+  - {name: frontend, paths: [frontend]}
+  - {name: backend, paths: [src, tests]}
+  - {name: docs, paths: [docs, CLAUDE.md, README.md, AGENTS.md, CHANGELOG.md]}
+  - {name: bench, paths: [bench, scripts]}
+files_inbox: inbox                       # downloads dropped into the project (gitignored)
+procs:
+  protect: ["^SCREEN", "^tmux", "vite", "uvicorn", "tensorscope", "mcp", "gitlab-runner"]

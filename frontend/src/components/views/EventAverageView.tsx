@@ -13,6 +13,8 @@
  * from WorkspaceMain (the registry entry is a placeholder).
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { stackEventAverageSeries } from "./eventAverageStack";
+import { useEventStreamsStore } from "../../store/eventStreamsStore";
 import {
   decodeArrowSlice,
   extractEventAverage,
@@ -25,6 +27,8 @@ type EventAverageViewProps = {
   tensorName: string | null;
   /** Streams already known to the session (StateDTO.events). */
   eventStreams: EventStreamMetaDTO[];
+  /** Active tensor's [tmin, tmax] (s), when known — gates disjoint streams. */
+  tensorTimeRange?: [number, number] | null;
 };
 
 const AGGREGATES: EventAverageAggregate[] = ["mean", "median", "snr", "std"];
@@ -38,22 +42,49 @@ function selectVisibleSeries<T>(series: T[]): T[] {
   return Array.from({ length: N_VISIBLE }, (_, i) => series[Math.floor(i * step)]);
 }
 
-export function EventAverageView({ tensorName, eventStreams }: EventAverageViewProps) {
+export function EventAverageView({ tensorName, eventStreams, tensorTimeRange }: EventAverageViewProps) {
   const defaultStream = eventStreams[0]?.name ?? null;
   const [streamName, setStreamName] = useState<string | null>(defaultStream);
   const [pre, setPre] = useState(1.0);
   const [post, setPost] = useState(1.0);
   const [aggregate, setAggregate] = useState<EventAverageAggregate>("mean");
   const [poolChannels, setPoolChannels] = useState(false);
+  // Stack multi-row averages like the timeseries (laminar profile) instead
+  // of overlaying them on one axis (D4R round 5 (a)). Default on.
+  const [stacked, setStacked] = useState(true);
   const [maxEvents, setMaxEvents] = useState(200);
 
   // Auto-pick the first stream once it shows up
   useEffect(() => {
     if (!streamName && defaultStream) setStreamName(defaultStream);
   }, [streamName, defaultStream]);
+  // Follow the ACTIVE pinned stream (agent set_event_streams / user pin):
+  // the panel otherwise latched the first-ever stream and silently averaged
+  // day-2 events on a day-4 tensor (D4R round-5 retest #1). The user can
+  // still pick another stream; the select re-follows on the next change.
+  const activeStreamName = useEventStreamsStore((s) => s.activeStreamName);
+  useEffect(() => {
+    if (activeStreamName && eventStreams.some((s) => s.name === activeStreamName)) {
+      setStreamName(activeStreamName);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStreamName]);
 
   const validLag = pre > 0 && post > 0;
-  const ready = tensorName && streamName && validLag;
+  // A stream whose events all live outside this tensor's time range (another
+  // day's stream in a multi-session workspace) can never average here — the
+  // server would 400 every time, and each invalidation re-fired the request
+  // (D4R: 24 identical 400s per day-lanes run). Don't query; say why instead.
+  const streamMeta = eventStreams.find((s) => s.name === streamName) ?? null;
+  const streamDisjoint = Boolean(
+    tensorTimeRange &&
+      streamMeta &&
+      typeof streamMeta.time_range?.[0] === "number" &&
+      typeof streamMeta.time_range?.[1] === "number" &&
+      (streamMeta.time_range[1] < tensorTimeRange[0] ||
+        streamMeta.time_range[0] > tensorTimeRange[1]),
+  );
+  const ready = tensorName && streamName && validLag && !streamDisjoint;
 
   const traceRequest = useMemo(
     () =>
@@ -136,6 +167,11 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
     const lagHi = lags[lags.length - 1];
     const lagRange = lagHi - lagLo || 1;
     const visible = selectVisibleSeries(trace.series);
+    // Stacked laminar layout: per-row additive offsets, row 0 on top.
+    const stackLayout = stacked
+      ? stackEventAverageSeries(visible)
+      : { offsets: visible.map(() => 0), rowOffset: 0 };
+    const offs = stackLayout.offsets;
 
     // y range across all visible series (and band if present)
     let yMin = Infinity;
@@ -145,17 +181,18 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       (bandRef.current?.series ?? []).map((s) => [s.key, s.values] as const),
     );
 
-    for (const s of visible) {
+    visible.forEach((s, idx) => {
       for (let i = 0; i < s.values.length; i++) {
         const v = s.values[i];
         if (!Number.isFinite(v)) continue;
+        const shifted = v + offs[idx];
         const std = bandByKey.get(s.key)?.[i];
-        const lo = Number.isFinite(std) ? v - (std as number) : v;
-        const hi = Number.isFinite(std) ? v + (std as number) : v;
+        const lo = Number.isFinite(std) ? shifted - (std as number) : shifted;
+        const hi = Number.isFinite(std) ? shifted + (std as number) : shifted;
         if (lo < yMin) yMin = lo;
         if (hi > yMax) yMax = hi;
       }
-    }
+    });
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
       yMin = -1;
       yMax = 1;
@@ -211,12 +248,15 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       const x = lagToX(lag);
       ctx.fillText(lag.toFixed(2), x, MARGIN.top + plotH + 14);
     }
-    ctx.textAlign = "right";
-    for (let i = 0; i < 3; i++) {
-      const frac = i / 2;
-      const v = yMax - frac * yRange;
-      const y = valToY(v);
-      ctx.fillText(v.toExponential(1), MARGIN.left - 4, y + 3);
+    if (stackLayout.rowOffset === 0) {
+      // Absolute y ticks only make sense unstacked; stacked mode labels rows.
+      ctx.textAlign = "right";
+      for (let i = 0; i < 3; i++) {
+        const frac = i / 2;
+        const v = yMax - frac * yRange;
+        const y = valToY(v);
+        ctx.fillText(v.toExponential(1), MARGIN.left - 4, y + 3);
+      }
     }
     ctx.textAlign = "center";
     ctx.fillText("lag (s)", MARGIN.left + plotW / 2, h - 4);
@@ -224,16 +264,16 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
     // Std band (only when bandData present and matches per-series key).
     if (bandByKey.size > 0) {
       ctx.fillStyle = "rgba(115, 210, 222, 0.18)";
-      for (const s of visible) {
+      visible.forEach((s, idx) => {
         const stds = bandByKey.get(s.key);
-        if (!stds) continue;
+        if (!stds) return;
         ctx.beginPath();
         for (let i = 0; i < lags.length; i++) {
           const v = s.values[i];
           const sd = stds[i];
           if (!Number.isFinite(v) || !Number.isFinite(sd)) continue;
           const x = lagToX(lags[i]);
-          const y = valToY(v + (sd as number));
+          const y = valToY(v + offs[idx] + (sd as number));
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
@@ -242,12 +282,12 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
           const sd = stds[i];
           if (!Number.isFinite(v) || !Number.isFinite(sd)) continue;
           const x = lagToX(lags[i]);
-          const y = valToY(v - (sd as number));
+          const y = valToY(v + offs[idx] - (sd as number));
           ctx.lineTo(x, y);
         }
         ctx.closePath();
         ctx.fill();
-      }
+      });
     }
 
     // Mean / aggregate lines
@@ -271,7 +311,7 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
           continue;
         }
         const x = lagToX(lags[i]);
-        const y = valToY(v);
+        const y = valToY(v + offs[idx]);
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -281,6 +321,23 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       }
       ctx.stroke();
     });
+    // Stacked mode: per-row labels at each row's baseline, left of the plot.
+    if (stackLayout.rowOffset > 0) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.75)";
+      ctx.font = "9px sans-serif";
+      ctx.textAlign = "right";
+      // Label decimation: with many rows in a short panel the labels collide
+      // (18 rows in ~130 px, D4R round-5 retest #4) — draw only labels at
+      // least 11 px below the previous drawn one.
+      let lastLabelY = -Infinity;
+      visible.forEach((s, idx) => {
+        const y = valToY(offs[idx]);
+        if (y > MARGIN.top - 2 && y < MARGIN.top + plotH + 2 && y - lastLabelY >= 11) {
+          ctx.fillText(s.label.slice(0, 12), MARGIN.left - 4, y + 3);
+          lastLabelY = y;
+        }
+      });
+    }
   };
 
   useLayoutEffect(() => {
@@ -303,7 +360,7 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
   useEffect(() => {
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [traceData, bandData]);
+  }, [traceData, bandData, stacked]);
 
   if (eventStreams.length === 0) {
     return (
@@ -399,6 +456,20 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
         >
           pool
         </button>
+        <button
+          type="button"
+          className={`ts-tool${stacked ? " active" : ""}`}
+          style={{ width: "auto", height: "auto", padding: "2px 10px" }}
+          onClick={() => setStacked((v) => !v)}
+          title="Stack per-row averages like the timeseries (laminar profile) instead of overlaying them"
+        >
+          stack
+        </button>
+        {streamDisjoint && (
+          <span style={{ color: "#ffd166" }}>
+            stream outside this tensor's time range — pick this day's stream
+          </span>
+        )}
         {traceQuery.isFetching && <span style={{ opacity: 0.6 }}>computing…</span>}
         {traceQuery.isError && (
           <span style={{ color: "#ef476f" }}>

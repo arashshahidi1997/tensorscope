@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { handlePairingMessage } from "./pairingStream";
+import { applyPairUiDiff, handlePairingMessage } from "./pairingStream";
 import { useSelectionStore } from "../store/selectionStore";
+import { useAppStore } from "../store/appStore";
+import { useLayoutStore } from "../store/layoutStore";
+import type { PairUiDTO } from "./types";
 
 beforeEach(() => {
   useSelectionStore.setState({
@@ -12,6 +15,7 @@ beforeEach(() => {
     freq: { freq: 0 },
     event: { eventId: null, streamName: null },
   });
+  useAppStore.setState({ pairChannels: null, activeViews: [], selectedTensor: null });
 });
 
 function freshClient(): QueryClient {
@@ -105,5 +109,208 @@ describe("handlePairingMessage", () => {
       qc,
     );
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("applies the pair viewport on viewport_changed (friction 1)", () => {
+    useSelectionStore.setState({ timeWindow: [5593, 5653], hasInitialized: true });
+    handlePairingMessage(
+      JSON.stringify({ type: "viewport_changed", payload: { time_range: [5481.1, 5484.1] } }),
+      freshClient(),
+    );
+    expect(useSelectionStore.getState().timeWindow[0]).toBeCloseTo(5481.1);
+    expect(useSelectionStore.getState().timeWindow[1]).toBeCloseTo(5484.1);
+  });
+
+  it("sets agent-chosen rows on channels_changed and clears on null (friction 3)", () => {
+    const qc = freshClient();
+    handlePairingMessage(
+      JSON.stringify({ type: "channels_changed", payload: { channels: [3, 1, 7] } }),
+      qc,
+    );
+    expect(useAppStore.getState().pairChannels).toEqual([3, 1, 7]);
+    handlePairingMessage(
+      JSON.stringify({ type: "channels_changed", payload: { channels: null } }),
+      qc,
+    );
+    expect(useAppStore.getState().pairChannels).toBeNull();
+  });
+
+  it("sets active views on views_changed; null restores all-on (friction 5)", () => {
+    const qc = freshClient();
+    handlePairingMessage(
+      JSON.stringify({ type: "views_changed", payload: { views: ["timeseries", "navigator"] } }),
+      qc,
+    );
+    expect(useAppStore.getState().activeViews).toEqual(["timeseries", "navigator"]);
+    handlePairingMessage(
+      JSON.stringify({ type: "views_changed", payload: { views: null } }),
+      qc,
+    );
+    expect(useAppStore.getState().activeViews).toEqual([]);
+  });
+
+  it("invalidates slice queries on display_changed (friction 2)", () => {
+    const qc = freshClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    handlePairingMessage(
+      JSON.stringify({
+        type: "display_changed",
+        payload: { tensor: "lfp", params: { mode: "native", offset: 120 } },
+      }),
+      qc,
+    );
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["slice"] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["slice-v2"] });
+  });
+
+  it("switches the selected tensor on active_tensor_changed (friction 6)", () => {
+    useAppStore.setState({ selectedTensor: "a" });
+    handlePairingMessage(
+      JSON.stringify({ type: "active_tensor_changed", payload: { name: "b" } }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().selectedTensor).toBe("b");
+  });
+});
+
+describe("applyPairUiDiff (poll fallback)", () => {
+  const baseUi = (over: Partial<PairUiDTO> = {}): PairUiDTO => ({
+    rev: 1,
+    selection: { time: 0, freq: 0, ap: 0, ml: 0, channel: null },
+    viewport: { time_range: null },
+    active_tensor: null,
+    visible_channels: null,
+    active_views: null,
+    display: {},
+    ...over,
+  });
+
+  it("boot (prev=null): applies server viewport + controls to a fresh page", () => {
+    const ui = baseUi({
+      viewport: { time_range: [10, 13] },
+      visible_channels: [0, 5],
+      active_views: ["timeseries"],
+      active_tensor: "ses10",
+    });
+    applyPairUiDiff(ui, null, freshClient());
+    expect(useSelectionStore.getState().timeWindow).toEqual([10, 13]);
+    expect(useAppStore.getState().pairChannels).toEqual([0, 5]);
+    expect(useAppStore.getState().activeViews).toEqual(["timeseries"]);
+    expect(useAppStore.getState().selectedTensor).toBe("ses10");
+  });
+
+  it("applies only fields whose values changed between polls", () => {
+    const prev = baseUi({ viewport: { time_range: [10, 13] }, rev: 1 });
+    // User panned locally to [20, 23]; the server still holds [10, 13] but
+    // rev bumped for an unrelated reason — viewport must NOT be stomped.
+    useSelectionStore.setState({ timeWindow: [20, 23], hasInitialized: true });
+    const ui = baseUi({ viewport: { time_range: [10, 13] }, rev: 2, visible_channels: [1] });
+    applyPairUiDiff(ui, prev, freshClient());
+    expect(useSelectionStore.getState().timeWindow).toEqual([20, 23]);
+    expect(useAppStore.getState().pairChannels).toEqual([1]);
+  });
+
+  it("invalidates slices when display params changed between polls", () => {
+    const qc = freshClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    const prev = baseUi({ rev: 1 });
+    const ui = baseUi({
+      rev: 2,
+      display: { lfp: { mode: "native", offset: 100, gain: 1, center: true } },
+    });
+    applyPairUiDiff(ui, prev, qc);
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["slice-v2"] });
+  });
+
+  it("applies agent sidebar tab + grid layout + panel routing (round 2)", () => {
+    useLayoutStore.setState({ activeSidebarTab: "explore", sidebarCollapsed: true });
+    useAppStore.setState({ gridLayout: "default", panelTensorOverrides: {} });
+    const ui = baseUi({
+      sidebar_tab: "events",
+      grid_layout: "probe_lanes",
+      panel_tensors: { depth_map: "npix", timeseries_npx: "npix" },
+    });
+    applyPairUiDiff(ui, null, freshClient());
+    expect(useLayoutStore.getState().activeSidebarTab).toBe("events");
+    expect(useLayoutStore.getState().sidebarCollapsed).toBe(false);
+    expect(useAppStore.getState().gridLayout).toBe("probe_lanes");
+    // setGridLayout seeds probe-lane defaults; the agent routing lands on top.
+    expect(useAppStore.getState().panelTensorOverrides["depth_map"]).toBe("npix");
+    expect(useAppStore.getState().panelTensorOverrides["timeseries_npx"]).toBe("npix");
+  });
+
+  it("ignores an unknown sidebar tab / grid layout instead of crashing", () => {
+    useLayoutStore.setState({ activeSidebarTab: "explore", sidebarCollapsed: false });
+    useAppStore.setState({ gridLayout: "default" });
+    const ui = baseUi({ sidebar_tab: "bogus", grid_layout: "nope" });
+    applyPairUiDiff(ui, null, freshClient());
+    expect(useLayoutStore.getState().activeSidebarTab).toBe("explore");
+    expect(useAppStore.getState().gridLayout).toBe("default");
+  });
+});
+
+describe("handlePairingMessage — round-2 events", () => {
+  it("tracks_changed invalidates the track + brainstate queries", () => {
+    const qc = freshClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    handlePairingMessage(
+      JSON.stringify({ type: "tracks_changed", payload: { name: "brainstate", kind: "categorical" } }),
+      qc,
+    );
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["tracks"] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["brainstate-meta"] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["brainstate-intervals"] });
+  });
+
+  it("sidebar_changed selects the tab and un-collapses the sidebar", () => {
+    useLayoutStore.setState({ activeSidebarTab: "explore", sidebarCollapsed: true });
+    handlePairingMessage(
+      JSON.stringify({ type: "sidebar_changed", payload: { tab: "events" } }),
+      freshClient(),
+    );
+    expect(useLayoutStore.getState().activeSidebarTab).toBe("events");
+    expect(useLayoutStore.getState().sidebarCollapsed).toBe(false);
+  });
+
+  it("time_axis_changed flips the tick mode (and boot applies it)", () => {
+    useAppStore.setState({ timeAxisMode: "absolute" });
+    handlePairingMessage(
+      JSON.stringify({ type: "time_axis_changed", payload: { mode: "event" } }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().timeAxisMode).toBe("event");
+    // Unknown modes are ignored.
+    handlePairingMessage(
+      JSON.stringify({ type: "time_axis_changed", payload: { mode: "bogus" } }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().timeAxisMode).toBe("event");
+    // Boot snapshot restores it after a reload.
+    useAppStore.setState({ timeAxisMode: "absolute" });
+    const bootUi: PairUiDTO = {
+      rev: 1,
+      selection: { time: 0, freq: 0, ap: 0, ml: 0, channel: null },
+      viewport: { time_range: null },
+      active_tensor: null,
+      visible_channels: null,
+      active_views: null,
+      display: {},
+      time_axis: "event",
+    };
+    applyPairUiDiff(bootUi, null, freshClient());
+    expect(useAppStore.getState().timeAxisMode).toBe("event");
+  });
+
+  it("layout_changed applies the preset then the routing", () => {
+    useAppStore.setState({ gridLayout: "default", panelTensorOverrides: {} });
+    handlePairingMessage(
+      JSON.stringify({
+        type: "layout_changed",
+        payload: { grid_layout: "probe_lanes", panel_tensors: { depth_map: "npix" } },
+      }),
+      freshClient(),
+    );
+    expect(useAppStore.getState().gridLayout).toBe("probe_lanes");
+    expect(useAppStore.getState().panelTensorOverrides["depth_map"]).toBe("npix");
   });
 });

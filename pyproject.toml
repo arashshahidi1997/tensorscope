@@ -66,6 +66,9 @@ h5py = "*"
 zarr = "*"
 scikit-image = "*"
 pyfftw = "*"
+# Read per-session NWB session bundles (events + brainstate epochs + behavior)
+# in the `tensorscope_nwb_audit.py` launcher. Pulls hdmf transitively.
+pynwb = "*"
 
 [tool.pixi.pypi-dependencies]
 tensorscope = { path = ".", editable = true }
@@ -83,6 +86,17 @@ default = { features = ["dev"] }
 test = "pytest tests/ -q"
 demo-data = "python scripts/generate_demo_data.py --output-dir data/demo"
 serve = "python -m tensorscope.cli serve data/demo_lfp.nc --host 127.0.0.1 --port 8000"
+# Quick-launch the sub-01/ses-04 spindle-blob audit (real iEEG, first 600s, --pair).
+# Reuses the cached bundle in /tmp via --keep. Override port/host by appending,
+# e.g. `pixi run spindle-audit -- --port 8001`. Script lives in the pixecog repo.
+spindle-audit = "python /storage2/arash/projects/pixecog/code/scratch/tensorscope_spindle_audit.py --keep --host 127.0.0.1 --port 8000"
+# Navigation-performance audit on a long synthetic (or --data) session — pan
+# sweep, concurrent fan-out (GIL), channel tax, window scaling. See bench/NAV_RESULTS.md.
+# Append args after `--`, e.g. `pixi run bench-nav -- --quick` / `-- --duration 600 --channels 384`.
+bench-nav = "python bench/nav_audit.py"
+# End-to-end HTTP variant: spawns a real `tensorscope serve` and measures the full
+# round-trip (uvicorn single-worker threadpool included). `-- --quick` for a smoke.
+bench-nav-http = "python bench/nav_http_bench.py"
 build-py = "python -m build"
 frontend-install = { cmd = "npm install", cwd = "frontend" }
 frontend-dev = { cmd = "npm run dev", cwd = "frontend" }

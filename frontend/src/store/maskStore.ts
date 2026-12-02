@@ -1,10 +1,11 @@
 /**
  * Channel mask store — per-tensor list of flat ids excluded from views.
  *
- * Flat id convention mirrors the server: for grid (AP, ML) tensors,
- * `id = ap_idx * n_ml + ml_idx`. Frontend stores Set<number> for fast
- * membership tests during render; persists as Array<number> per tensor
- * via `localStorage` so masks survive a refresh but not a server restart.
+ * Flat id convention mirrors the server (ADR-0012): for grid tensors it is
+ * ML-major — `id = ml_idx * n_ap + ap_idx` (ML = display columns, AP = rows;
+ * the natural C-order of the canonical (time, ML, AP) layout). Frontend stores
+ * Set<number> for fast membership tests during render; persists as Array<number>
+ * per tensor via `localStorage` so masks survive a refresh but not a server restart.
  */
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
@@ -17,8 +18,8 @@ export type TensorMaskState = {
 type MaskActions = {
   setMask: (tensor: string, ids: number[]) => void;
   toggleId: (tensor: string, id: number) => void;
-  toggleRow: (tensor: string, apIdx: number, nML: number) => void;
-  toggleCol: (tensor: string, mlIdx: number, nAP: number, nML: number) => void;
+  toggleRow: (tensor: string, apIdx: number, nAP: number, nML: number) => void;
+  toggleCol: (tensor: string, mlIdx: number, nAP: number) => void;
   clearMask: (tensor: string) => void;
   invertMask: (tensor: string, total: number) => void;
   setInteriorOnly: (tensor: string, nAP: number, nML: number, ringDepth: number) => void;
@@ -29,6 +30,31 @@ export type MaskStore = TensorMaskState & MaskActions & {
   /** Convenience: returns the mask for `tensor` as a Set for O(1) lookup. */
   getMaskedSet: (tensor: string) => Set<number>;
 };
+
+/**
+ * Which AP rows / ML columns are *fully* masked (every cell in them), for the
+ * spatial-map row/col blob fill-state. ML-major flat id = ml*nAP + ap (ADR-0012).
+ * Pure — unit-tested without a canvas.
+ */
+export function fullyMaskedRowsCols(
+  masked: Set<number>,
+  nAP: number,
+  nML: number,
+): { rows: Set<number>; cols: Set<number> } {
+  const rows = new Set<number>();
+  const cols = new Set<number>();
+  for (let ap = 0; ap < nAP; ap++) {
+    let all = nML > 0;
+    for (let ml = 0; ml < nML; ml++) if (!masked.has(ml * nAP + ap)) { all = false; break; }
+    if (all) rows.add(ap);
+  }
+  for (let ml = 0; ml < nML; ml++) {
+    let all = nAP > 0;
+    for (let ap = 0; ap < nAP; ap++) if (!masked.has(ml * nAP + ap)) { all = false; break; }
+    if (all) cols.add(ml);
+  }
+  return { rows, cols };
+}
 
 export const useMaskStore = create<MaskStore>()(
   persist(
@@ -55,12 +81,12 @@ export const useMaskStore = create<MaskStore>()(
           return { masks: { ...s.masks, [tensor]: next } };
         }),
 
-      toggleRow: (tensor, apIdx, nML) =>
+      toggleRow: (tensor, apIdx, nAP, nML) =>
         set((s) => {
           const current = new Set(s.masks[tensor] ?? []);
-          // If any cell in this row is unmasked, mask the whole row; otherwise
-          // unmask the whole row. Mirrors cogpy's row-toggle semantics.
-          const rowIds = Array.from({ length: nML }, (_, ml) => apIdx * nML + ml);
+          // A display row = fixed AP, spanning all ML. If any cell is unmasked,
+          // mask the whole row; otherwise unmask it. ML-major: id = ml*nAP + ap.
+          const rowIds = Array.from({ length: nML }, (_, ml) => ml * nAP + apIdx);
           const allMasked = rowIds.every((id) => current.has(id));
           if (allMasked) rowIds.forEach((id) => current.delete(id));
           else rowIds.forEach((id) => current.add(id));
@@ -72,10 +98,11 @@ export const useMaskStore = create<MaskStore>()(
           return { masks: { ...s.masks, [tensor]: next } };
         }),
 
-      toggleCol: (tensor, mlIdx, nAP, nML) =>
+      toggleCol: (tensor, mlIdx, nAP) =>
         set((s) => {
           const current = new Set(s.masks[tensor] ?? []);
-          const colIds = Array.from({ length: nAP }, (_, ap) => ap * nML + mlIdx);
+          // A display column = fixed ML, spanning all AP. ML-major: id = ml*nAP + ap.
+          const colIds = Array.from({ length: nAP }, (_, ap) => mlIdx * nAP + ap);
           const allMasked = colIds.every((id) => current.has(id));
           if (allMasked) colIds.forEach((id) => current.delete(id));
           else colIds.forEach((id) => current.add(id));
@@ -116,7 +143,7 @@ export const useMaskStore = create<MaskStore>()(
         for (let ap = 0; ap < nAP; ap++) {
           for (let ml = 0; ml < nML; ml++) {
             const isEdge = ap < r || ap >= nAP - r || ml < r || ml >= nML - r;
-            if (isEdge) ids.push(ap * nML + ml);
+            if (isEdge) ids.push(ml * nAP + ap);  // ML-major
           }
         }
         get().setMask(tensor, ids);
@@ -131,7 +158,13 @@ export const useMaskStore = create<MaskStore>()(
     }),
     {
       name: "tensorscope:masks:v1",
-      version: 1,
+      // v2: the flat-id convention flipped AP-major → ML-major (ADR-0012). Saved
+      // v1 masks carry AP-major ids that NaN the WRONG channels, and they can't be
+      // remapped without each tensor's grid dims — so drop them on upgrade. A bare
+      // version bump keeps the old state (zustand only resets when a migrate is
+      // provided), hence the explicit clear.
+      version: 2,
+      migrate: () => ({ masks: {} }),
     },
   ),
 );

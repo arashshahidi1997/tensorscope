@@ -1,5 +1,6 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import {
+  coordNativeFs,
   makeDefaultSliceRequest,
   makeNavigatorRequest,
   makePSDLiveRequest,
@@ -12,12 +13,16 @@ import {
   useV2ChannelFrameQuery,
   useV2PSDAverageQuery,
   useV2PSDLiveQuery,
+  useV2SpatialMovieQuery,
   useV2SpatialQuery,
   useV2SpectrogramQuery,
   useV2TimeseriesQuery,
 } from "../../api/queries";
+import { usePlaybackStore } from "../../store/playbackStore";
+import type { SpatialCell } from "../../api/arrow";
 import type { CoordSummary, ElectrodeLayoutDTO, SelectionDTO, TensorSliceRequestDTO } from "../../api/types";
 import { buildViewQueryStatusMaps } from "./viewQueryStatus";
+import { makeInspectTimeseriesRequest, MAX_INSPECT_WIDTH_S } from "./inspectWindow";
 
 /**
  * Resolve the tensor a given panel/slot should fetch against (Track C1).
@@ -81,6 +86,18 @@ export type WorkspaceDataParams = {
   activeBand: [number, number] | null;
   /** Measured timeseries panel width (CSS px) → viewport-derived point budget (P6). */
   timeseriesPixelWidth?: number;
+  /** Visible channel band for the timeseries fetch (ADR-0011 Phase 1), or null to
+   *  fetch all channels. When set, the main timeseries + its bandpass overlay ask
+   *  the server for only these channels (the npx lane still fetches all, C5). */
+  channelWindow?: { start: number; total: number; channels: number[] } | null;
+  /**
+   * Inspect-event mode (additive). When true the main timeseries fetch uses an
+   * un-decimated full-resolution request (`downsample:"none"`) over the visible
+   * window so a detected event shows individual oscillation cycles. The window
+   * is already clamped tight (≤ 8 s) by the inspect action before this fires.
+   * Leaves every other view — and normal (non-inspect) navigation — untouched.
+   */
+  inspectMode?: boolean;
 };
 
 /**
@@ -127,7 +144,15 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     activeBand,
     timeseriesPixelWidth,
     depthCsd,
+    channelWindow,
+    inspectMode,
   } = params;
+
+  // ADR-0011 Phase 1: when the tensor has more channels than the viewport draws,
+  // fetch only the visible band. `channels` is a no-op server-side for grid
+  // (time, AP, ML) tensors (they have no `channel` dim), so this is safe to send
+  // unconditionally; it only takes effect for channel-native tensors.
+  const tsChannels = channelWindow?.channels ?? null;
 
   // Per-slot tensor routing (Track C1): each query fetches against its panel's
   // resolved tensor (`panelTensorOverrides[slot] ?? selectedTensor`). With no
@@ -137,14 +162,35 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const tensorFor = (slotId: string) =>
     resolveTensorForSlot(panelTensorOverrides, selectedTensor, slotId);
 
+  // Base timeseries request. Inspect-event mode (additive) swaps the decimated
+  // LOD request for a full-resolution `downsample:"none"` request over the
+  // (already tight, ≤ 8 s) visible window — every sample, so fast oscillations
+  // show individual cycles. Normal navigation (`inspectMode` false) takes the
+  // unchanged decimated path. `safeWindow` is the visible, data-clamped window;
+  // the inspect action has already narrowed it, so no LOD-tile overscan snap is
+  // wanted (we want exactly the visible samples, raw).
+  //
+  // Guard: only take the full-res path while the window is within the ≤ 8 s cap.
+  // If the user zooms back out while inspect mode is still on, the un-decimated
+  // fetch would risk the server's 60 k-sample cap (a 400); falling back to the
+  // decimated path keeps the panel correct (the action clamps to ≤ 8 s, so this
+  // only triggers on a deliberate widen — a small epsilon absorbs FP drift).
+  const inspectWindowOk =
+    inspectMode && safeWindow[1] - safeWindow[0] <= MAX_INSPECT_WIDTH_S + 1e-6;
+  const timeseriesBaseReq =
+    inspectWindowOk
+      ? makeInspectTimeseriesRequest(selectionDraft, safeWindow)
+      : makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord));
+
   // Contract-v2 is the only data path. Each view's query returns the
   // pre-extracted shape the view consumes directly (no v1 long-format decode).
   const timeseriesV2Query = useV2TimeseriesQuery(
     tensorFor("timeseries"),
-    flags.hasTimeseries
-      ? withFocus(
-          makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth),
-        )
+    flags.hasTimeseries && timeCoord
+      ? withFocus({
+          ...timeseriesBaseReq,
+          ...(tsChannels ? { channels: tsChannels } : {}),
+        })
       : null,
     "Timeseries",
   );
@@ -155,9 +201,14 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // and vice-versa. See ScatterMapView / GET /tensors/{name}/electrodes.
   const electrodesQuery = useElectrodesQuery(tensorFor("spatial_map"));
   const spatialGeometry = electrodesQuery.data?.geometry ?? null;
-  const spatialReq = flags.hasSpatial
-    ? makeDefaultSliceRequest("spatial_map", selectionDraft, safeWindow)
-    : null;
+  // During playback the spatial map is driven frame-by-frame from a preloaded
+  // movie cube (below), so suppress the per-cursor on-demand fetch — otherwise
+  // a 30 Hz cursor would churn one request per tick and never settle.
+  const playing = usePlaybackStore((s) => s.playing);
+  const spatialReq =
+    flags.hasSpatial && !playing
+      ? makeDefaultSliceRequest("spatial_map", selectionDraft, safeWindow)
+      : null;
   const spatialV2Query = useV2SpatialQuery(
     tensorFor("spatial_map"),
     spatialGeometry === "planar" ? null : spatialReq,
@@ -166,12 +217,22 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     tensorFor("spatial_map"),
     spatialGeometry === "planar" ? spatialReq : null,
   );
+  // Playback cube: one fetch of N spatial frames over the visible window;
+  // indexed by the live cursor below so the map evolves with the playhead at
+  // zero per-frame network cost. Only fetched while playing.
+  const spatialMovieQuery = useV2SpatialMovieQuery(
+    tensorFor("spatial_map"),
+    safeWindow,
+    selectionDraft,
+    spatialGeometry === "planar",
+    playing && flags.hasSpatial,
+  );
   // depth_map: linear-probe analogue of spatial_map (Neuropixels DV). Same
   // ±0.25 s instantaneous slice shape; server collapses time → (channel,)
   // profile with the depth coord. No v2 extractor yet → stays v1.
   const depthMapSliceQuery = useSliceQuery(
     tensorFor("depth_map"),
-    flags.hasDepthMap
+    flags.hasDepthMap && timeCoord
       ? makeDefaultSliceRequest(depthCsd ? "csd" : "depth_map", selectionDraft, safeWindow)
       : null,
   );
@@ -179,7 +240,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // extractor yet → stays v1.
   const rasterSliceQuery = useSliceQuery(
     tensorFor("raster"),
-    flags.hasRaster ? makeDefaultSliceRequest("raster", selectionDraft, safeWindow) : null,
+    flags.hasRaster && timeCoord ? makeDefaultSliceRequest("raster", selectionDraft, safeWindow) : null,
   );
   // trajectory: full-session position path (time, axis). Pinned full-range
   // request (like the navigator) so the whole arena is visible and the query
@@ -199,7 +260,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // slicer yet → stays v1.
   const spectrogramSliceQuery = useSliceQuery(
     tensorFor("spectrogram"),
-    flags.hasSpectrogram ? makeDefaultSliceRequest("spectrogram", selectionDraft, safeWindow) : null,
+    flags.hasSpectrogram && timeCoord ? makeDefaultSliceRequest("spectrogram", selectionDraft, safeWindow) : null,
   );
   // Tier-2 deprioritization gate (P5): hold the expensive spectral queries
   // until the cheap Tier-0 timeseries query has settled, so a scrub/pan
@@ -217,7 +278,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     // psd_live is one cube feeding three sub-views (heatmap/curve/spatial); they
     // must share a tensor, so it routes off the heatmap slot's override.
     tensorFor("psd_heatmap"),
-    flags.hasPSDLive && !tier0Pending
+    flags.hasPSDLive && !tier0Pending && timeCoord
       ? makePSDLiveRequest(
           selectionDraft,
           psd.windowS,
@@ -235,7 +296,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // timeseries / navigator visible range once it settles.
   const spectrogramLiveV2Query = useV2SpectrogramQuery(
     tensorFor("spectrogram_live"),
-    flags.hasSpectrogramLive
+    flags.hasSpectrogramLive && timeCoord
       ? withFocus(
           makeSpectrogramLiveRequest(selectionDraft, expensiveSafeWindow, {
             fmin_hz: spec.fmin,
@@ -259,10 +320,11 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // Fires only when a band preset is active. Reuses the timeseries shape —
   // server applies `bandpass` after slicing.
   const bandpassRequest =
-    flags.hasTimeseries && activeBand
+    flags.hasTimeseries && activeBand && timeCoord
       ? withFocus({
-          ...makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth),
+          ...timeseriesBaseReq,
           bandpass: { lo_hz: activeBand[0], hi_hz: activeBand[1] },
+          ...(tsChannels ? { channels: tsChannels } : {}),
         })
       : null;
   const timeseriesBandpassQuery = useV2TimeseriesQuery(
@@ -277,14 +339,29 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   // is intentionally NOT applied — the npx lane shows all channels (C5).
   const timeseriesNpxV2Query = useV2TimeseriesQuery(
     tensorFor("timeseries_npx"),
-    flags.hasTimeseriesNpx
-      ? makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth)
+    flags.hasTimeseriesNpx && timeCoord
+      ? makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord))
       : null,
     "TimeseriesNpx",
   );
+  // Filtered-band overlay for the npx lane (D4R round-5 retest #2): the main
+  // bandpass query is pinned to the `timeseries` slot's tensor, so the second
+  // lane showed raw traces whatever the band. Same band, the lane's request.
+  const bandpassNpxRequest =
+    flags.hasTimeseriesNpx && activeBand && timeCoord
+      ? {
+          ...makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord)),
+          bandpass: { lo_hz: activeBand[0], hi_hz: activeBand[1] },
+        }
+      : null;
+  const timeseriesBandpassNpxQuery = useV2TimeseriesQuery(
+    tensorFor("timeseries_npx"),
+    bandpassNpxRequest,
+    "TimeseriesBandpassNpx",
+  );
   const spectrogramNpxV2Query = useV2SpectrogramQuery(
     tensorFor("spectrogram_npx"),
-    flags.hasSpectrogramNpx
+    flags.hasSpectrogramNpx && timeCoord
       ? makeSpectrogramLiveRequest(selectionDraft, expensiveSafeWindow, {
           fmin_hz: spec.fmin,
           fmax_hz: spec.fmax,
@@ -313,8 +390,44 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const v2SpectrogramData = useStickyData(spectrogramLiveV2Query.data);
   const v2NavigatorData = useStickyData(navigatorV2Query.data);
   const v2BandpassData = useStickyData(timeseriesBandpassQuery.data, Boolean(activeBand));
-  const v2SpatialData = useStickyData(spatialV2Query.data);
-  const v2ScatterValues = useStickyData(spatialScatterQuery.data);
+  const v2BandpassNpxData = useStickyData(timeseriesBandpassNpxQuery.data, Boolean(activeBand));
+  const v2SpatialDataSticky = useStickyData(spatialV2Query.data);
+  const v2ScatterValuesSticky = useStickyData(spatialScatterQuery.data);
+
+  // Pick the movie frame nearest the live cursor (≤240 frames → linear scan is
+  // negligible). Feeds the spatial map during playback; falls back to the last
+  // on-demand frame while the cube loads or when paused.
+  const movie = spatialMovieQuery.data;
+  const playbackFrame = useMemo(() => {
+    if (!playing || !movie || movie.frames.length === 0) return null;
+    const t = selectionDraft.time;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < movie.frames.length; i++) {
+      const d = Math.abs(movie.frames[i].time - t);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return movie.frames[best];
+  }, [playing, movie, selectionDraft.time]);
+
+  const playbackCells: SpatialCell[] | null =
+    playbackFrame && movie?.kind === "grid"
+      ? (playbackFrame as { cells: SpatialCell[] }).cells
+      : null;
+  const playbackValues: number[] | null =
+    playbackFrame && movie?.kind === "planar"
+      ? (playbackFrame as { values: number[] }).values
+      : null;
+
+  const v2SpatialData = playbackCells ?? v2SpatialDataSticky;
+  const v2ScatterValues = playbackValues ?? v2ScatterValuesSticky;
+  // Lock the color scale to the cube's global range during playback so frames
+  // don't flicker from per-frame autoscaling.
+  const spatialValueRange: [number, number] | null =
+    playing && movie ? [movie.min, movie.max] : null;
   const v2PsdLiveData = useStickyData(psdLiveV2Query.data);
   const v2PsdAverageData = useStickyData(psdAverageV2Query.data);
   const v2TimeseriesNpxData = useStickyData(timeseriesNpxV2Query.data);
@@ -353,11 +466,14 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     v2SpatialData,
     /** Planar-probe scatter: per-channel values (channel order) + geometry. */
     v2ScatterValues,
+    /** Locked [min,max] for the spatial map during playback (color-lock), else null. */
+    spatialValueRange,
     electrodes: (electrodesQuery.data ?? null) as ElectrodeLayoutDTO | null,
     spatialGeometry,
     v2PsdLiveData,
     v2PsdAverageData,
     v2TimeseriesNpxData,
+    v2BandpassNpxData,
     v2SpectrogramNpxData,
     // Raw query handles for the render's loading/error branches.
     depthMapSliceQuery,

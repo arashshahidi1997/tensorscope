@@ -83,14 +83,36 @@ export function RasterView({ slice, tensorName }: SliceViewProps & { tensorName?
         src.data[px + 3] = 255;
       }
     }
-    // Blit via a temp canvas so we can scale with imageSmoothing off.
+    // Blit via a temp canvas so we can scale with imageSmoothing off. A
+    // small bottom gutter holds time ticks (D4R round-5 follow-up: the
+    // depth×time image had no time labels, so its window read as arbitrary).
+    const TICK_GUTTER = 16;
+    const imgH = Math.max(1, h - TICK_GUTTER);
     const tmp = document.createElement("canvas");
     tmp.width = nTime;
     tmp.height = nChannels;
     tmp.getContext("2d")?.putImageData(src, 0, 0);
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(tmp, 0, 0, nTime, nChannels, 0, 0, w, h);
+    ctx.drawImage(tmp, 0, 0, nTime, nChannels, 0, 0, w, imgH);
+    if (raster.times.length > 1 && h > TICK_GUTTER + 8) {
+      const t0 = raster.times[0];
+      const t1 = raster.times[raster.times.length - 1];
+      ctx.font = "9px sans-serif";
+      for (let i = 0; i < 4; i++) {
+        const f = i / 3;
+        const x = f * (w - 1);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+        ctx.beginPath();
+        ctx.moveTo(x, imgH);
+        ctx.lineTo(x, imgH + 3);
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
+        ctx.textAlign = i === 0 ? "left" : i === 3 ? "right" : "center";
+        const t = t0 + f * (t1 - t0);
+        ctx.fillText(`${t.toFixed(2)} s`, Math.min(Math.max(x, 2), w - 2), h - 4);
+      }
+    }
   }, [raster, range, maskedSet]);
 
   if (!raster || raster.nChannels === 0) {

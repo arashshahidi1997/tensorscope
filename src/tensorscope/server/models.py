@@ -52,7 +52,7 @@ class ViewportDTO(BaseModel):
 class MaskStateDTO(BaseModel):
     """Per-tensor channel mask: flat ids of channels excluded from views.
 
-    For grid (AP, ML) tensors, ``masked_ids[i] = ap_idx * n_ml + ml_idx``.
+    For grid tensors, ``masked_ids[i] = ml_idx * n_ap + ap_idx`` (ML-major).
     For (channel,) tensors, ``masked_ids[i]`` is the channel index.
     Empty list means "no channels masked, everything visible".
     """
@@ -183,6 +183,20 @@ class TensorMetaDTO(TensorSummaryDTO):
 
     available_views: list[str]
     coords: list[CoordSummaryDTO]
+    # JSON-coerced DataArray attrs (private "_"-prefixed keys dropped). Lets
+    # the frontend read dataset-provided annotations such as
+    # ``channel_labels`` (list of per-channel row names) without a schema
+    # change per attr. Pair friction 4.
+    attrs: dict[str, Any] = Field(default_factory=dict)
+
+
+class EventStyleDTO(BaseModel):
+    """Visual styling for an event stream (mirrors core EventStyle)."""
+
+    color: str
+    marker: str
+    line_width: float
+    alpha: float
 
 
 class EventStreamMetaDTO(BaseModel):
@@ -194,6 +208,11 @@ class EventStreamMetaDTO(BaseModel):
     n_events: int = Field(ge=0)
     time_range: tuple[float | None, float | None]
     columns: list[str]
+    # Only set when the stream carries an EXPLICIT style (detector defaults,
+    # add_events(style=…)); a stream left on the default EventStyle() omits it
+    # so the frontend keeps assigning distinct palette hues by pin order
+    # instead of painting every unstyled stream the same default red.
+    style: EventStyleDTO | None = None
 
 
 class EventRecordDTO(BaseModel):
@@ -677,6 +696,22 @@ class TensorPostDTO(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class TrackPostDTO(BaseModel):
+    """Body for POST /tracks — runtime context-track injection (pair round 2).
+
+    ``payload`` is a 1-D ``(time,)`` DataArray in the pairing wire envelope.
+    A categorical track (integer codes + ``state_names`` attr, or
+    ``track_kind="categorical"``) named ``"brainstate"`` also becomes the
+    session's brainstate source, so the hypnogram strip and NREM overlays
+    light up for agent-fed sessions.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    payload: dict[str, Any]
+
+
 class EventStreamPostDTO(BaseModel):
     """Body for POST /events — runtime event-stream injection.
 
@@ -826,3 +861,271 @@ class EventDecisionListDTO(BaseModel):
     path: str | None = None
     format: Literal["parquet", "csv"] | None = None
     saved_at: int | None = None
+
+
+# ── Agent-pairing control surface (pair-mode UI driving) ────────────────────
+#
+# DTOs for /api/v1/pair/* — the marimo-pair-style control surface an agent
+# uses to drive what the browser shows (docs/log/issue/
+# issue-arash-20261201-212903-584060.md). All endpoints work in any mode but
+# only change what a HUMAN sees under `serve --pair` (shared ServerState).
+
+
+class PairDisplayDTO(BaseModel):
+    """Per-tensor timeseries display mode (friction 2).
+
+    ``zscore`` (default): per-channel robust z-score + stacking offset of
+    ``offset`` z-units (legacy behaviour; ``offset`` defaults to 3.0).
+
+    ``native``: traces stay in data units (µV). Each channel is optionally
+    centered (per-channel median subtracted when ``center`` is true), scaled
+    by ``gain``, then stacked with a vertical offset of ``offset`` data units
+    per row. When ``offset`` is omitted a stable default is derived from the
+    per-channel robust scale (≈6× its median), so traces separate without
+    knowing amplitudes in advance.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["zscore", "native"] = "zscore"
+    offset: float | None = Field(default=None, gt=0.0)
+    gain: float = Field(default=1.0, gt=0.0)
+    center: bool = True
+
+
+class PairChannelsDTO(BaseModel):
+    """Agent-chosen visible timeseries rows (friction 3).
+
+    ``channels`` holds flat channel ids in DISPLAY ORDER (top → bottom).
+    ``None`` restores the default paging window (first N channels, [ / ] to
+    scroll). For grid tensors the flat id is ML-major (ADR-0012).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    channels: list[int] | None = None
+
+
+class PairViewsDTO(BaseModel):
+    """Agent-chosen active view panels (friction 5).
+
+    ``views`` is an explicit allow-list of view ids (e.g. ``["timeseries",
+    "navigator"]``); panels not listed are hidden and their queries never
+    fire. ``None`` restores "all available views on".
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    views: list[str] | None = None
+
+
+class PairEventStreamsDTO(BaseModel):
+    """Agent-chosen event-stream overlay set (D4R friction A).
+
+    ``streams`` are stream names in draw order; all of them get pinned onto
+    the timeseries overlay (and the first becomes the active table stream).
+    ``None`` releases agent control — the user's own pin set stays.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    streams: list[str] | None = None
+
+
+class PairActiveTensorDTO(BaseModel):
+    """Switch the tensor the workspace views render."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+
+
+class PairEventStepDTO(BaseModel):
+    """Step the cursor to the next/previous event of a stream (friction 6).
+
+    ``window_s``: when set, the viewport re-centers on the event with this
+    width; when omitted, the current viewport width is preserved (falling
+    back to 3 s when no viewport was ever set).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stream: str = Field(min_length=1)
+    direction: Literal["next", "prev"] = "next"
+    window_s: float | None = Field(default=None, gt=0.0)
+    # Attribute filter (round-2 friction 3): a pandas ``DataFrame.query``
+    # expression over the stream's columns, e.g.
+    # ``"dg_over_ca1 < 2 & above_h & -90 <= phase <= 0"``. Note pandas ``in``
+    # is MEMBERSHIP (``x in [1, 2]``), not a range — use chained comparison
+    # for ranges. A bad expression is a 400 naming the error.
+    where: str | None = None
+    # Brainstate filter: keep only events whose time falls in this state's
+    # intervals (per the session's brainstate track), e.g. ``"NREM"``.
+    state: str | None = None
+    # Past the last (or before the first) event: wrap to the other end
+    # instead of returning stepped=False with the state untouched.
+    wrap: bool = False
+
+
+class PairEventStepResultDTO(BaseModel):
+    """Reply for POST /pair/event_step."""
+
+    stream: str
+    event_id: str | None = None
+    time: float | None = None
+    stepped: bool = False
+    n_events: int = Field(ge=0)
+    # Events matching the where/state filter (== n_events when unfiltered).
+    n_matching: int | None = None
+    # Echo of the applied filter, for read-back/provenance.
+    where: str | None = None
+    state: str | None = None
+    # The stepped-to event's full row (all attribute columns, JSON-coerced) —
+    # lets the agent narrate "this ripple: DG/CA1 0.8, phase −60°" without a
+    # second query. None when stepped is False.
+    record: dict[str, Any] | None = None
+    selection: SelectionDTO | None = None
+    viewport: ViewportDTO | None = None
+
+
+class PairFidelityDTO(BaseModel):
+    """What the last time-windowed slice ACTUALLY served for one tensor.
+
+    The pair-mode "plausible but wrong display" guard (round-2 friction 6):
+    a driving agent can read back the effective sample rate, the decimation
+    factor versus the native rate, the units, and the display mode, instead
+    of trusting that a rendered trace is full fidelity.
+    """
+
+    view_type: str
+    window_s: float | None = None
+    n_time: int | None = None
+    effective_fs: float | None = None
+    native_fs: float | None = None
+    # native_fs / effective_fs (>= 1.0 means decimated); None when unknown.
+    decimation: float | None = None
+    units: str | None = None
+    display_mode: str = "zscore"
+    downsample: str = "minmax"
+
+
+class PairLayoutDTO(BaseModel):
+    """PUT /pair/layout — grid preset + per-panel tensor routing (friction 4).
+
+    ``grid_layout`` picks a view-grid preset (``probe_lanes`` = ECoG + NPX
+    lanes on the shared time axis). ``panel_tensors`` maps slot ids (e.g.
+    ``timeseries``, ``timeseries_npx``, ``depth_map``, ``spectrogram_npx``)
+    to registered tensor names — unknown tensors are a 400. Omitted fields
+    leave that half untouched; ``panel_tensors={}`` clears the overrides.
+    """
+
+    grid_layout: (
+        Literal["default", "signal_space", "spectral", "events", "probe_lanes"] | None
+    ) = None
+    panel_tensors: dict[str, str] | None = None
+    # Per-row height weights (row id → flex-grow weight, round 5 (c)); e.g.
+    # {"cortex": 2, "hippocampus": 3} in probe_lanes. None leaves them; {}
+    # resets to equal heights.
+    row_weights: dict[str, float] | None = None
+
+
+class PairTimeOffsetDTO(BaseModel):
+    """PUT /pair/time_offset/{tensor} — view this tensor shifted by offset_s.
+
+    Day-comparison lanes (round 4 #1): sessions never share absolute time, so
+    a lane routed at another day's tensor showed nothing. With an offset, a
+    request for window [t0, t1] reads the tensor at [t0+offset, t1+offset]
+    and the returned time coords are shifted back — the tensor behaves as if
+    it lived on the shared axis. Event-align two days by setting
+    ``offset_s = other_day_event_t - this_day_event_t``. ``0`` clears.
+    """
+
+    offset_s: float = 0.0
+
+
+class PairBandDTO(BaseModel):
+    """PUT /pair/band — the timeseries band-filter overlay (round 5 (b)).
+
+    ``lo_hz``/``hi_hz`` set a custom band (e.g. 0.5–4 for slow waves,
+    120–250 for ripples); both ``None`` turns the overlay off. Applies to
+    the timeseries panels globally (per-row subsets are future work).
+    """
+
+    lo_hz: float | None = Field(default=None, gt=0.0)
+    hi_hz: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _both_or_neither(self) -> "PairBandDTO":
+        if (self.lo_hz is None) != (self.hi_hz is None):
+            raise ValueError("set both lo_hz and hi_hz, or neither (off)")
+        if self.lo_hz is not None and self.hi_hz is not None and self.hi_hz <= self.lo_hz:
+            raise ValueError("hi_hz must exceed lo_hz")
+        return self
+
+
+class PairEventFilterDTO(BaseModel):
+    """PUT /pair/event_filter — persist a filter for stepping + averaging.
+
+    Applied to event_average and as the DEFAULT for event_step (explicit
+    per-call where/state win). Both None clears.
+    """
+
+    where: str | None = None
+    state: str | None = None
+
+
+class PairTimeAxisDTO(BaseModel):
+    """PUT /pair/time_axis — how timeseries x ticks read.
+
+    ``"event"``: ticks show t − cursor ("0 = event" after an event_step, on
+    EVERY lane — including offset day lanes, whose aligned event sits at the
+    same shared-axis cursor). ``"absolute"``: raw recording seconds.
+    """
+
+    mode: Literal["absolute", "event"] = "absolute"
+
+
+class PairSidebarDTO(BaseModel):
+    """PUT /pair/sidebar — point the user's sidebar at a tab (e.g. the event
+    table) so the agent can bring a non-grid panel on screen."""
+
+    tab: Literal["explore", "graph", "tensors", "events", "pipeline"]
+
+
+class PairUiDTO(BaseModel):
+    """Snapshot of the shared pair-session UI state + a change counter.
+
+    ``rev`` increments on every published state change; a cheap poll of this
+    endpoint is the SSE fallback for proxy chains that buffer event streams.
+    """
+
+    rev: int = Field(ge=0)
+    selection: SelectionDTO
+    viewport: ViewportDTO
+    active_tensor: str | None = None
+    visible_channels: list[int] | None = None
+    active_views: list[str] | None = None
+    event_streams: list[str] | None = None
+    display: dict[str, PairDisplayDTO] = Field(default_factory=dict)
+    # Per-tensor fidelity of the last served time-windowed slice (friction 6).
+    fidelity: dict[str, PairFidelityDTO] = Field(default_factory=dict)
+    # Agent-chosen sidebar tab, or None = untouched (friction 2: event table).
+    sidebar_tab: str | None = None
+    # Agent-chosen grid preset + per-slot tensor routing (friction 4).
+    grid_layout: str | None = None
+    panel_tensors: dict[str, str] = Field(default_factory=dict)
+    # View ids the ACTIVE tensor supports (server-side ids; the frontend
+    # expands "psd_live" into its three sub-views). Lets an agent see that
+    # e.g. spatial_map is inapplicable to a (time, channel) tensor instead
+    # of silently listing it as active (D4R round-2 (c)).
+    available_views: list[str] | None = None
+    # Per-tensor view-time offsets (round 4 #1 — event-aligned day lanes).
+    time_offsets: dict[str, float] = Field(default_factory=dict)
+    # Band-filter overlay [lo_hz, hi_hz], or None = off (round 5 (b)).
+    band: tuple[float, float] | None = None
+    # Per-row height weights (round 5 (c)).
+    row_weights: dict[str, float] = Field(default_factory=dict)
+    # Persistent event filter for stepping + averaging, or None.
+    event_filter: dict[str, str | None] | None = None
+    # Timeseries x-tick mode: "absolute" | "event" (t − cursor, 0 = event).
+    time_axis: str = "absolute"

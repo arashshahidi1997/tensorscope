@@ -21,6 +21,21 @@ import xarray as xr
 
 def _array_to_payload(arr: np.ndarray) -> dict[str, Any]:
     contiguous = np.ascontiguousarray(arr)
+    if contiguous.dtype.kind in ("U", "S", "O"):
+        # String / object arrays cannot round-trip through raw bytes: an
+        # object array's buffer holds pointers, and the decoder's
+        # np.frombuffer refuses it ("cannot create an OBJECT array from
+        # memory buffer") — the add_tensor 400 on string channel coords.
+        # Send the values as a JSON string list instead.
+        values = [
+            v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+            for v in contiguous.ravel().tolist()
+        ]
+        return {
+            "dtype": "str",
+            "shape": [int(s) for s in contiguous.shape],
+            "strings": values,
+        }
     return {
         "dtype": str(contiguous.dtype),
         "shape": [int(s) for s in contiguous.shape],
@@ -29,9 +44,16 @@ def _array_to_payload(arr: np.ndarray) -> dict[str, Any]:
 
 
 def _payload_to_array(payload: dict[str, Any]) -> np.ndarray:
+    shape = tuple(int(s) for s in payload["shape"])
+    strings = payload.get("strings")
+    if strings is not None:
+        # String branch (see _array_to_payload): decode to a fixed-width
+        # unicode array — never object dtype, so downstream xarray/Arrow
+        # serialization stays well-defined.
+        arr = np.array([str(s) for s in strings], dtype=np.str_)
+        return arr.reshape(shape)
     raw = base64.b64decode(payload["data_b64"])
     arr = np.frombuffer(raw, dtype=np.dtype(payload["dtype"]))
-    shape = tuple(int(s) for s in payload["shape"])
     return arr.reshape(shape)
 
 

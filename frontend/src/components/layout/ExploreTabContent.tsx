@@ -68,6 +68,7 @@ export function ExploreTabContent({ onCommitSelection }: ExploreTabContentProps)
     setSpecFmax,
     setSpecNpersegS,
     setSpecNoverlapPct,
+    maskingMode,
   } = useAppStore();
 
   // Pull bounds for the SelectionPanel sliders from the active tensor's
@@ -298,7 +299,11 @@ export function ExploreTabContent({ onCommitSelection }: ExploreTabContentProps)
         />
       </CollapsibleSection>
 
-      <CollapsibleSection title="Channel Mask" defaultOpen={false}>
+      <CollapsibleSection
+        key={maskingMode ? "mask-open" : "mask-closed"}
+        title="Channel Mask"
+        defaultOpen={maskingMode}
+      >
         <MaskPanel
           tensorName={selectedTensor}
           nAP={(() => {

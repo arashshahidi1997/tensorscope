@@ -3,11 +3,11 @@
 
 PYTHON    ?= python
 SNAKEMAKE ?= snakemake
-DATALAD   ?= /storage/share/python/environments/Anaconda3/envs/labpy/bin/datalad
-MKDOCS    ?= /storage/share/python/environments/Anaconda3/envs/rag/bin/python -m mkdocs
-PROJIO    ?= /storage/share/python/environments/Anaconda3/envs/rag/bin/python -m projio
-NOTIO     ?= /storage/share/python/environments/Anaconda3/envs/rag/bin/python -m notio
-PANDOC    ?= /storage/share/python/environments/Anaconda3/envs/labpy/bin/pandoc
+DATALAD   ?= datalad
+MKDOCS    ?= /storage2/arash/infra/uv-tools/projio/bin/python3 -m mkdocs
+PROJIO    ?= projio
+NOTIO     ?= notio
+PANDOC    ?= pandoc
 MATLAB    ?= matlab
 PUBLISH   ?= /storage2/arash/infra/bin/publish_pypi.sh
 MSG       ?= Update
@@ -20,7 +20,7 @@ PANDOC_FILTER ?= .projio/filters/include.lua
 
 # --- DataLad targets ---
 save:
-	$(DATALAD) save -m "$(MSG)"
+	$(DATALAD) save -r -m "$(MSG)"
 
 push:
 	$(DATALAD) push --to github

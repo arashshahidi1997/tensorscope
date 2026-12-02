@@ -20,11 +20,31 @@ export const EVENT_STREAM_PALETTE: string[] = [
 /** Color reserved for the coincidence glyph (ring + connector). */
 export const COINCIDENCE_COLOR = "#ff3b30";
 
-/** Resolve a per-stream color from its position in the pinned list. Streams
- *  not present in `pinnedStreams` fall through to the last palette hue so
- *  the renderer never gets `undefined` even on a transient race between
- *  pin/unpin and the next query refetch. */
-export function getStreamColor(streamName: string, pinnedStreams: string[]): string {
+/** A stream meta's explicit style colour, when the server surfaced one
+ *  (detector defaults, `add_events(style=…)`). Streams registered without a
+ *  style carry no `style` field and keep the positional palette. */
+type StreamWithStyle = { name: string; style?: { color?: string } | null };
+
+function explicitStyleColor(
+  streamName: string,
+  streams: readonly StreamWithStyle[] | undefined,
+): string | null {
+  const color = streams?.find((s) => s.name === streamName)?.style?.color;
+  return typeof color === "string" && color.length > 0 ? color : null;
+}
+
+/** Resolve a per-stream color: an explicit server-side style colour wins;
+ *  otherwise the stream's position in the pinned list picks a palette hue.
+ *  Streams not present in `pinnedStreams` fall through to the last palette
+ *  hue so the renderer never gets `undefined` even on a transient race
+ *  between pin/unpin and the next query refetch. */
+export function getStreamColor(
+  streamName: string,
+  pinnedStreams: string[],
+  streams?: readonly StreamWithStyle[],
+): string {
+  const styled = explicitStyleColor(streamName, streams);
+  if (styled) return styled;
   const idx = pinnedStreams.indexOf(streamName);
   if (idx < 0) return EVENT_STREAM_PALETTE[EVENT_STREAM_PALETTE.length - 1];
   return EVENT_STREAM_PALETTE[idx % EVENT_STREAM_PALETTE.length];
@@ -32,11 +52,20 @@ export function getStreamColor(streamName: string, pinnedStreams: string[]): str
 
 /** Color map for a given pinned-stream list — exposed as a Map so views
  *  that render many events can do O(1) lookups instead of re-computing
- *  indexOf per event. */
-export function buildStreamColorMap(pinnedStreams: string[]): Map<string, string> {
+ *  indexOf per event. Pass the stream metas so explicitly-styled streams
+ *  keep their own colour; unstyled ones still take palette hues by pin
+ *  position (styled streams don't shift their neighbours' hues). */
+export function buildStreamColorMap(
+  pinnedStreams: string[],
+  streams?: readonly StreamWithStyle[],
+): Map<string, string> {
   const m = new Map<string, string>();
   for (let i = 0; i < pinnedStreams.length; i++) {
-    m.set(pinnedStreams[i], EVENT_STREAM_PALETTE[i % EVENT_STREAM_PALETTE.length]);
+    m.set(
+      pinnedStreams[i],
+      explicitStyleColor(pinnedStreams[i], streams) ??
+        EVENT_STREAM_PALETTE[i % EVENT_STREAM_PALETTE.length],
+    );
   }
   return m;
 }

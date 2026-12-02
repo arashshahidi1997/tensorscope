@@ -315,24 +315,36 @@ export function extractTimeseriesV2(t: LabeledTensor): ColumnarTimeseries {
     }
   } else if (
     seriesDims.length === 2 &&
-    seriesDims[0].name === "AP" &&
-    seriesDims[1].name === "ML"
+    seriesDims.some((d) => d.name === "AP") &&
+    seriesDims.some((d) => d.name === "ML")
   ) {
+    // Grid timeseries — one series per (AP, ML), labelled `(ap,ml)` and keyed
+    // `ap-{ap}-ml-{ml}`. Detect AP/ML BY NAME (not position) so BOTH canonical
+    // orders decode: cogpy/ADR-0012 serves (time, ML, AP), while some tensors are
+    // (time, AP, ML). Iterate AP-outer/ML-inner for a stable key format that the
+    // views' flat-id parsers (seriesKeyFlatId, the `ap-\d+-ml-\d+` NAP inference)
+    // expect; perSeriesIdx maps back to the REAL dim positions so the stride
+    // gather stays correct whichever way the two axes are ordered on the wire.
+    const apPos = seriesDims.findIndex((d) => d.name === "AP");
+    const mlPos = seriesDims.findIndex((d) => d.name === "ML");
     const apVals = coords["AP"];
     const mlVals = coords["ML"];
     if (!apVals || !mlVals) return { times: [], series: [] };
     series = [];
     perSeriesIdx = [];
-    for (let a = 0; a < seriesDims[0].size; a++) {
-      for (let m = 0; m < seriesDims[1].size; m++) {
+    for (let a = 0; a < seriesDims[apPos].size; a++) {
+      for (let m = 0; m < seriesDims[mlPos].size; m++) {
         const ap = (apVals as Float64Array | string[])[a];
         const ml = (mlVals as Float64Array | string[])[m];
+        const idx = [0, 0];
+        idx[apPos] = a;
+        idx[mlPos] = m;
         series.push({
           key: `ap-${ap}-ml-${ml}`,
           label: `(${ap},${ml})`,
           values: new Float32Array(nT),
         });
-        perSeriesIdx.push([a, m]);
+        perSeriesIdx.push(idx);
       }
     }
   } else {

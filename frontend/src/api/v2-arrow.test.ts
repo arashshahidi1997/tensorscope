@@ -339,6 +339,59 @@ describe("extractTimeseriesV2", () => {
     }
   });
 
+  it("decodes a (time, ML, AP) cube (ADR-0012) with ap-/ml- keys and correct values", () => {
+    // ADR-0012 canonical grid order is (time, ML, AP). AP/ML must be detected by
+    // NAME, not position, so keys stay `ap-{ap}-ml-{ml}` (the format the views'
+    // flat-id parsers / NAP inference expect) and each series carries the right
+    // physical cell — NOT the generic `ML0-AP0` fallback that silently no-ops the
+    // timeseries mask-mode / region tint on grid data.
+    const times = [0.0, 0.1, 0.2, 0.3];
+    const ap = [0, 1];
+    const ml = [0, 1, 2];
+    const nT = times.length,
+      nAP = ap.length,
+      nML = ml.length;
+    const data = new Float32Array(nT * nML * nAP);
+    // C-order over (time, ML, AP); a distinct value encodes (ti, ap, ml).
+    for (let ti = 0; ti < nT; ti++)
+      for (let m = 0; m < nML; m++)
+        for (let a = 0; a < nAP; a++)
+          data[ti * nML * nAP + m * nAP + a] = ti * 100 + a * 10 + m;
+
+    const labeled: LabeledTensor = {
+      meta: {
+        version: "2.0",
+        dims: ["time", "ML", "AP"],
+        shape: [nT, nML, nAP],
+        dtype: "float32",
+        units: "uV",
+        attrs: {},
+        display_transforms: [],
+      },
+      data,
+      coords: {
+        time: Float64Array.from(times),
+        ML: Float64Array.from(ml),
+        AP: Float64Array.from(ap),
+      },
+    };
+    const v2 = extractTimeseriesV2(labeled);
+
+    expect(v2.series.map((s) => s.key).sort()).toEqual(
+      ["ap-0-ml-0", "ap-0-ml-1", "ap-0-ml-2", "ap-1-ml-0", "ap-1-ml-1", "ap-1-ml-2"].sort(),
+    );
+    const byKey = new Map(v2.series.map((s) => [s.key, s]));
+    for (let a = 0; a < nAP; a++) {
+      for (let m = 0; m < nML; m++) {
+        const s = byKey.get(`ap-${ap[a]}-ml-${ml[m]}`);
+        expect(s).toBeDefined();
+        for (let ti = 0; ti < nT; ti++) {
+          expect(s!.values[ti]).toBeCloseTo(ti * 100 + a * 10 + m, 5);
+        }
+      }
+    }
+  });
+
   it("supports (time, channel) layout with `Ch{n}` labels", () => {
     const labeled: LabeledTensor = {
       meta: {

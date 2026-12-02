@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import base64
 import json
 import logging
@@ -33,7 +34,11 @@ from tensorscope.server.models import (
     ElectrodeDTO,
     ElectrodeLayoutDTO,
     EventStreamMetaDTO,
+    EventStyleDTO,
+    PairFidelityDTO,
     LayoutDTO,
+    PairDisplayDTO,
+    PairUiDTO,
     ProbeLayoutDTO,
     ProcessingParamsDTO,
     SelectionDTO,
@@ -59,6 +64,18 @@ _VIEW_RESULT_CACHE_MAX = 64
 # budget, instead of min/max-enveloping a 150k×256 full-rate window every
 # request. Levels coarser than the tensor (target >= time length) are skipped.
 _LOD_LEVELS: tuple[int, ...] = (4_000, 16_000, 64_000)
+# Safety cap on un-decimated (downsample=NONE) time windows. A full-resolution
+# timeseries/raster request lets the frontend inspect every sample (e.g. ripples
+# 100–250 Hz) but must be bounded so a frontend bug can't request a 600 s
+# un-decimated payload and OOM/stall the single-worker server.
+MAX_FULLRES_SAMPLES = 60_000
+# Safety cap on the windowed element count read from a LAZY (memory-mapped)
+# recording, per slice. A lazy .lfp is served Neuroscope-style — only the visible
+# window is read from disk — so any single view must stay bounded; a full-session
+# (or huge-zoom) read would materialise the whole file into RAM and OOM the single
+# worker. 64 M elements ≈ 256 MB float32 worst-case (e.g. ~200 s × 256 ch);
+# normal bounded windows (tens of seconds × channels) are far below it. Over → 400.
+MAX_LAZY_WINDOW_CELLS = 64_000_000
 _VIEW_REGISTRY: dict[frozenset[str], list[str]] = {
     frozenset({"time", "AP", "ML"}): ["timeseries", "spatial_map", "raster", "propagation_frame", "propagation_movie", "navigator", "psd_live", "spectrogram_live", "event_average"],
     frozenset({"time", "channel"}): ["timeseries", "raster", "navigator", "psd_live", "spectrogram_live", "event_average"],
@@ -126,7 +143,55 @@ class ServerState:
     # alongside the LOD ladder. Initialized in __post_init__ for deepcopy isolation.
     _channel_scale_cache: dict = None  # type: ignore[assignment]
     _subscribers: list[_Subscriber] = field(default_factory=list)
-    # Per-tensor channel masks (flat channel ids: ap*n_ml+ml for grid, or channel idx).
+    # Long-poll waiters on the rev counter (GET /pair/ui?wait_rev=…): one
+    # (loop, future) per held request, resolved from publish() across the
+    # sync-route threadpool boundary. Push-equivalent latency through proxy
+    # chains that buffer SSE (D4R: the 2 s poll was the tensor-switch blank).
+    _rev_waiters: list = field(default_factory=list)
+    # Monotonic state-change counter (agent-pairing): bumped on every publish,
+    # with or without live subscribers, so a cheap poll of GET /pair/ui can
+    # detect changes even when an intermediate proxy buffers the SSE stream.
+    _rev: int = 0
+    # Agent-pairing UI controls (/pair router): which timeseries rows show
+    # (flat channel ids in display order), which view panels are active, and
+    # per-tensor display params. None ⇒ frontend defaults apply.
+    visible_channels: list[int] | None = None
+    active_views: list[str] | None = None
+    # Agent-chosen event-stream overlay set (names, draw order). None ⇒ the
+    # frontend's own pin state (user-managed, persisted) is left alone.
+    event_streams: list[str] | None = None
+    display_params: dict[str, PairDisplayDTO] = field(default_factory=dict)
+    # Friction 6 (pair round 2): per-tensor fidelity of the last served
+    # time-windowed slice (effective fs, decimation vs native, units, display
+    # mode) — read back via /pair/ui so a coarse or mis-scaled display is
+    # detectable by the driving agent instead of merely looking plausible.
+    slice_fidelity: dict[str, PairFidelityDTO] = field(default_factory=dict)
+    # Agent-chosen sidebar tab (None = never touched). Friction 2: lets the
+    # pair agent surface non-grid panels (the event table lives in a tab).
+    sidebar_tab: str | None = None
+    # True when the server runs under ``serve --pair`` (shared session).
+    # Pair sessions default µV-labelled tensors to the NATIVE display so an
+    # agent-fed recording reads in true amplitudes without a set_display per
+    # tensor (D4R round 3 #7). Explicit display_params always win.
+    pair_mode: bool = False
+    # Per-tensor view-time offsets (round 4 #1): slice requests for tensor T
+    # read T at [t0+offset, t1+offset] and return time coords shifted back,
+    # so another session's tensor can ride the shared axis event-aligned.
+    time_offsets: dict[str, float] = field(default_factory=dict)
+    # Band-filter overlay (round 5 (b)) + per-row height weights (round 5 (c)).
+    band: tuple[float, float] | None = None
+    row_weights: dict[str, float] = field(default_factory=dict)
+    # Persistent event filter (round-5 retest #1): {"where", "state"} applied
+    # to event_average and as the default for event_step (explicit per-call
+    # args win). Set via PUT /pair/event_filter; None = off.
+    event_filter: dict[str, str | None] | None = None
+    # Timeseries x-tick mode (round-5 follow-up): "absolute" | "event".
+    time_axis: str = "absolute"
+    # Agent-chosen grid preset + per-slot tensor routing (friction 4:
+    # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
+    grid_layout: str | None = None
+    panel_tensors: dict[str, str] = field(default_factory=dict)
+    # Per-tensor channel masks (flat channel ids: ml*n_ap+ap for grid, or channel idx).
     # Stored as sorted lists rather than sets so deepcopy + JSON round-trip is stable.
     channel_masks: dict[str, list[int]] = field(default_factory=dict)
     # Status from the last processing attempt — surfaced via slice meta so the
@@ -197,6 +262,269 @@ class ServerState:
         self.app_state.viewport = Viewport(time_range=(float(t_lo), float(t_hi)))
         return ViewportDTO.from_viewport(self.app_state.viewport)
 
+    # ── agent-pairing control surface (/pair router) ─────────────────────
+    async def wait_for_rev_change(self, rev: int, timeout_s: float) -> None:
+        """Hold until ``_rev`` exceeds ``rev`` or ``timeout_s`` passes.
+
+        Long-poll support for GET /pair/ui: the browser re-issues the request
+        as soon as it returns, so an agent action reaches the page within one
+        round-trip instead of a poll interval.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self._rev <= rev:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            waiter_loop = asyncio.get_running_loop()
+            fut: "asyncio.Future[None]" = waiter_loop.create_future()
+            entry = (waiter_loop, fut)
+            self._rev_waiters.append(entry)
+            try:
+                await asyncio.wait_for(fut, timeout=remaining)
+            except asyncio.TimeoutError:
+                return
+            finally:
+                try:
+                    self._rev_waiters.remove(entry)
+                except ValueError:
+                    pass
+
+    def pair_ui_dto(self) -> PairUiDTO:
+        """Snapshot of the agent-drivable UI state + the change counter."""
+        avail: list[str] | None = None
+        try:
+            node = self.get_node(self.app_state.active_tensor)
+            avail = list(available_views(node.data))
+        except Exception:
+            avail = None
+        return PairUiDTO(
+            rev=self._rev,
+            selection=SelectionDTO.from_selection(self.app_state.selection),
+            viewport=ViewportDTO.from_viewport(self.app_state.viewport),
+            active_tensor=self.app_state.active_tensor,
+            visible_channels=(
+                list(self.visible_channels) if self.visible_channels is not None else None
+            ),
+            active_views=list(self.active_views) if self.active_views is not None else None,
+            event_streams=list(self.event_streams) if self.event_streams is not None else None,
+            display=dict(self.display_params),
+            fidelity=dict(self.slice_fidelity),
+            sidebar_tab=self.sidebar_tab,
+            grid_layout=self.grid_layout,
+            panel_tensors=dict(self.panel_tensors),
+            available_views=avail,
+            time_offsets=dict(self.time_offsets),
+            band=self.band,
+            row_weights=dict(self.row_weights),
+            event_filter=dict(self.event_filter) if self.event_filter else None,
+            time_axis=self.time_axis,
+        )
+
+    def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
+        """Set which timeseries rows show (flat ids, display order); None resets."""
+        if channels is not None:
+            channels = [int(c) for c in channels]
+            if any(c < 0 for c in channels):
+                raise ValueError("channel ids must be >= 0")
+        self.visible_channels = channels
+        self.publish("channels_changed", {"channels": channels})
+        return channels
+
+    def set_active_views(self, views: list[str] | None) -> list[str] | None:
+        """Set the active view panels (explicit allow-list); None ⇒ all on."""
+        if views is not None:
+            views = [str(v) for v in views]
+        self.active_views = views
+        self.publish("views_changed", {"views": views})
+        return views
+
+    def set_active_tensor(self, name: str) -> str:
+        """Switch the workspace's active tensor (KeyError → 404 if unknown).
+
+        When the current viewport (or cursor) falls entirely outside the new
+        tensor's time range — multi-session reviews where each tensor covers
+        a different absolute time span — the view is reframed to the start of
+        the new tensor's range, preserving the window width (D4R friction B:
+        switching tensors otherwise left a blank panel).
+        """
+        node = self.app_state.tensors.get(name)  # raises KeyError if missing
+        self.app_state.active_tensor = name
+        self.publish("active_tensor_changed", {"name": name})
+
+        if "time" not in node.data.coords:
+            return name
+        tvals = node.data.coords["time"].values
+        if tvals.size == 0:
+            return name
+        tmin, tmax = float(tvals[0]), float(tvals[-1])
+        tr = self.app_state.viewport.time_range
+        sel_t = float(self.app_state.selection.time)
+        view_outside = tr is not None and (float(tr[1]) < tmin or float(tr[0]) > tmax)
+        cursor_outside = sel_t < tmin or sel_t > tmax
+        if view_outside or (tr is None and cursor_outside):
+            width = (float(tr[1]) - float(tr[0])) if tr is not None else 3.0
+            width = min(width, max(tmax - tmin, 1e-9))
+            lo, hi = tmin, tmin + width
+            selection = SelectionDTO.from_selection(self.app_state.selection)
+            selection = selection.model_copy(update={"time": max(0.0, (lo + hi) / 2.0)})
+            updated = self.update_selection(selection)
+            self.publish("selection_changed", updated.model_dump())
+            viewport = self.update_viewport(lo, hi)
+            self.publish("viewport_changed", viewport.model_dump(mode="json"))
+        return name
+
+    def set_pair_layout(
+        self,
+        grid_layout: str | None,
+        panel_tensors: dict[str, str] | None,
+        row_weights: dict[str, float] | None = None,
+    ) -> None:
+        """Set the grid preset and/or per-slot tensor routing (friction 4).
+
+        Unknown tensor names are a ValueError (→ 400) so a typo is loud.
+        ``panel_tensors={}`` clears the routing; ``None`` leaves it as is.
+        """
+        if panel_tensors is not None:
+            registered = set(self.app_state.tensors.list())
+            for slot, tensor in panel_tensors.items():
+                if tensor not in registered:
+                    raise ValueError(
+                        f"panel_tensors[{slot!r}]: unknown tensor {tensor!r} "
+                        f"(registered: {sorted(registered)})"
+                    )
+            self.panel_tensors = dict(panel_tensors)
+        if grid_layout is not None:
+            self.grid_layout = str(grid_layout)
+        if row_weights is not None:
+            self.row_weights = {
+                str(k): float(v) for k, v in row_weights.items() if float(v) > 0
+            }
+        self.publish(
+            "layout_changed",
+            {
+                "grid_layout": self.grid_layout,
+                "panel_tensors": dict(self.panel_tensors),
+                "row_weights": dict(self.row_weights),
+            },
+        )
+
+    def set_band(self, lo_hz: float | None, hi_hz: float | None) -> tuple[float, float] | None:
+        """Set (both None clears) the timeseries band-filter overlay."""
+        self.band = (float(lo_hz), float(hi_hz)) if lo_hz is not None and hi_hz is not None else None
+        self.publish("band_changed", {"band": list(self.band) if self.band else None})
+        return self.band
+
+    def set_event_filter(
+        self, where: str | None, state_name: str | None
+    ) -> dict[str, str | None] | None:
+        """Persist an event filter for stepping + averaging (both None clears)."""
+        if where is None and state_name is None:
+            self.event_filter = None
+        else:
+            self.event_filter = {"where": where, "state": state_name}
+        self.publish("event_filter_changed", {"filter": self.event_filter})
+        return self.event_filter
+
+    def set_time_offset(self, tensor: str, offset_s: float) -> float:
+        """Set (or clear, with 0) a tensor's view-time offset (round 4 #1)."""
+        self.get_node(tensor)  # KeyError → 404 on unknown tensor
+        off = float(offset_s)
+        if off == 0.0:
+            self.time_offsets.pop(tensor, None)
+        else:
+            self.time_offsets[tensor] = off
+        self.publish("time_offset_changed", {"tensor": tensor, "offset_s": off})
+        return off
+
+    def set_time_axis(self, mode: str) -> str:
+        """Switch timeseries x ticks between absolute and event-relative."""
+        self.time_axis = str(mode)
+        self.publish("time_axis_changed", {"mode": self.time_axis})
+        return self.time_axis
+
+    def set_sidebar_tab(self, tab: str) -> str:
+        """Point the user's sidebar at a tab (friction 2: event table)."""
+        self.sidebar_tab = str(tab)
+        self.publish("sidebar_changed", {"tab": self.sidebar_tab})
+        return self.sidebar_tab
+
+    def register_track(self, name: str, da: xr.DataArray) -> dict[str, Any]:
+        """Register a runtime context track (pair round 2, friction 2).
+
+        Validates the 1-D ``(time,)`` shape; a categorical track named
+        ``"brainstate"`` also becomes the session's brainstate source so the
+        hypnogram strip and brainstate overlays work for agent-fed sessions
+        (the back-compat ``/brainstates`` router reads ``self.brainstates``).
+        """
+        if tuple(str(d) for d in da.dims) != ("time",):
+            raise ValueError(
+                f"track {name!r} must be 1-D with dims ('time',), got {tuple(da.dims)}"
+            )
+        if "time" not in da.coords:
+            raise ValueError(f"track {name!r} needs a 'time' coordinate")
+        # state_names may arrive as a LIST attr (the natural xarray form);
+        # every reader splits a comma string, so normalize here — str() of a
+        # list produces "['a', 'b']" garbage labels (D4R round-3 retest #2).
+        state_names = da.attrs.get("state_names")
+        if isinstance(state_names, (list, tuple)):
+            da = da.copy()
+            da.attrs = dict(da.attrs)
+            da.attrs["state_names"] = ",".join(str(x).strip() for x in state_names)
+        kind = track_kind(da)
+        if kind == "categorical" and not str(da.attrs.get("state_names", "")).strip():
+            raise ValueError(
+                f"categorical track {name!r} needs a 'state_names' attr "
+                "(comma-separated labels)"
+            )
+        self.tracks[name] = da
+        if name == "brainstate" and kind == "categorical":
+            self.brainstates = da
+        meta = track_meta(name, da)
+        self.publish("tracks_changed", {"name": name, "kind": kind})
+        return meta
+
+    def set_event_streams(self, streams: list[str] | None) -> list[str] | None:
+        """Set which event streams overlay the timeseries (ValueError → 400).
+
+        Names must exist in the event registry. None releases agent control
+        (the browser keeps its current user-pinned set).
+        """
+        if streams is not None:
+            streams = [str(s) for s in streams]
+            known = set(self.events.list())
+            unknown = [s for s in streams if s not in known]
+            if unknown:
+                raise ValueError(f"unknown event stream(s): {unknown}")
+        self.event_streams = streams
+        self.publish("event_streams_changed", {"streams": streams})
+        return streams
+
+    def _display_for(self, name: str) -> PairDisplayDTO | None:
+        """Effective display params for a tensor: explicit set_display wins;
+        in pair mode, a tensor whose ``units`` attr is a voltage defaults to
+        the native display (true amplitudes) instead of the z-score stack."""
+        explicit = self.display_params.get(name)
+        if explicit is not None or not self.pair_mode:
+            return explicit
+        try:
+            units = str(self.get_node(name).data.attrs.get("units", "")).lower()
+        except Exception:
+            return None
+        if units in ("uv", "µv", "mv", "v", "microvolts", "millivolts", "volts"):
+            return PairDisplayDTO(mode="native", offset=None, gain=1.0, center=True)
+        return None
+
+    def set_display_params(self, tensor: str, params: PairDisplayDTO) -> PairDisplayDTO:
+        """Set the per-tensor timeseries display mode (KeyError → 404 if unknown).
+
+        The P1 view cache key includes the display dump, so stale cached
+        slices are never served after a change — no cache clear needed.
+        """
+        self.app_state.tensors.get(tensor)  # raises KeyError if missing
+        self.display_params[tensor] = params
+        self.publish("display_changed", {"tensor": tensor, "params": params.model_dump()})
+        return params
+
     def subscribe(self, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop) -> _Subscriber:
         """Register an async subscriber that will receive published events.
 
@@ -214,6 +542,17 @@ class ServerState:
 
     def publish(self, event_type: str, payload: Any) -> None:
         """Broadcast an event to all subscribers. Safe to call from sync routes."""
+        self._rev += 1  # poll fallback sees the change even with no SSE subscriber
+        # Wake long-poll waiters (cheap no-op when none are held).
+        for entry in list(self._rev_waiters):
+            waiter_loop, fut = entry
+            try:
+                waiter_loop.call_soon_threadsafe(_resolve_rev_future, fut)
+            except Exception:  # noqa: BLE001 — loop closed; drop the waiter
+                try:
+                    self._rev_waiters.remove(entry)
+                except ValueError:
+                    pass
         if not self._subscribers:
             return
         message = {"type": event_type, "payload": payload}
@@ -378,7 +717,17 @@ class ServerState:
     def _get_processed_tensor(self, name: str) -> xr.DataArray:
         """Get processed version of tensor, using cache if available."""
         node = self.get_node(name)
+        masked_ids = self.channel_masks.get(name, [])
+        # Masks change the PROCESSED tensor only via spatial smoothing (it excludes
+        # masked channels so a bad channel can't leak into neighbours). Fold masks
+        # into the cache hash ONLY when spatial_median is active; otherwise a mask
+        # toggle would needlessly invalidate the full-tensor processed / LOD /
+        # channel-scale caches and re-incur the ADR-0011 cold-start, even though the
+        # processed output doesn't depend on the mask. (The mask is still applied
+        # per-window downstream in apply_slice_request regardless.)
         params_hash = self.processing.model_dump_json()
+        if self.processing.spatial_median:
+            params_hash += "|masks=" + json.dumps(self.channel_masks, sort_keys=True)
 
         if self._processed_params_hash != params_hash:
             self._processed_cache.clear()
@@ -389,7 +738,7 @@ class ServerState:
 
         if name not in self._processed_cache:
             try:
-                processed = apply_processing(node.data, self.processing)
+                processed = apply_processing(node.data, self.processing, masked_ids=masked_ids)
                 self._processing_errors.pop(name, None)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger(__name__).warning(
@@ -453,7 +802,7 @@ class ServerState:
 
     def _view_cache_key(
         self, name: str, request: TensorSliceRequestDTO
-    ) -> tuple[str, str, tuple[int, ...], str]:
+    ) -> tuple[str, str, tuple[int, ...], str, str]:
         """Stable key for the P1 per-view result cache.
 
         Built from the full request dump (so every field that influences the
@@ -464,11 +813,15 @@ class ServerState:
         distinguish entries that legitimately coexist within one epoch.
         """
         masked = tuple(self.channel_masks.get(name, []))
+        display = self._display_for(name)
         return (
             name,
             request.model_dump_json(),
             masked,
             self.processing.model_dump_json(),
+            display.model_dump_json() if display is not None else "",
+            float(self.time_offsets.get(name, 0.0)),
+            json.dumps(self.event_filter, sort_keys=True) if self.event_filter else "",
         )
 
     def _prepare_slice(
@@ -487,13 +840,72 @@ class ServerState:
         cached = self._view_result_cache.get(key)
         if cached is not None:
             self._view_result_cache.move_to_end(key)
+            self._record_slice_fidelity(name, request, cached[0], cached[1])
             return cached
         result = self._prepare_slice_uncached(name, request)
+        # Strip internal lazy-source markers (the navigator-overview DataArray and
+        # the _lazy_source flag) so they never reach the Arrow encoder's metadata.
+        result[1].attrs.pop("_nav_overview", None)
+        result[1].attrs.pop("_lazy_source", None)
         self._view_result_cache[key] = result
         self._view_result_cache.move_to_end(key)
         while len(self._view_result_cache) > _VIEW_RESULT_CACHE_MAX:
             self._view_result_cache.popitem(last=False)
+        self._record_slice_fidelity(name, request, result[0], result[1])
         return result
+
+    def _record_slice_fidelity(
+        self,
+        name: str,
+        request: TensorSliceRequestDTO,
+        source: xr.DataArray,
+        sliced: xr.DataArray,
+    ) -> None:
+        """Record what the last time-windowed slice ACTUALLY served (friction 6).
+
+        Advisory only — never fails a slice. Runs on cache hits too so the
+        read-back always describes the most recently served window.
+        """
+        if request.view_type not in ("timeseries", "navigator") or request.time_range is None:
+            return
+        try:
+            n_time = int(sliced.sizes.get("time", 0))
+            t0, t1 = float(request.time_range[0]), float(request.time_range[1])
+            window_s = t1 - t0
+            effective_fs = (
+                (n_time - 1) / window_s if window_s > 0 and n_time > 1 else None
+            )
+            native_fs = None
+            attr_fs = source.attrs.get("fs")
+            if attr_fs is not None and float(attr_fs) > 0:
+                native_fs = float(attr_fs)
+            elif "time" in source.coords and int(source.coords["time"].size) > 1:
+                # First ~100 samples suffice for a uniform-grid estimate and
+                # stay cheap on lazy/memmap recordings (coords are in memory).
+                tv = np.asarray(source.coords["time"].values[:101], dtype=float)
+                dt = float(np.median(np.diff(tv)))
+                if dt > 0:
+                    native_fs = 1.0 / dt
+            decimation = (
+                native_fs / effective_fs
+                if native_fs is not None and effective_fs is not None and effective_fs > 0
+                else None
+            )
+            display = self._display_for(name)
+            units = source.attrs.get("units")
+            self.slice_fidelity[name] = PairFidelityDTO(
+                view_type=request.view_type,
+                window_s=window_s if window_s > 0 else None,
+                n_time=n_time or None,
+                effective_fs=effective_fs,
+                native_fs=native_fs,
+                decimation=decimation,
+                units=str(units) if units is not None else None,
+                display_mode=display.mode if display is not None else "zscore",
+                downsample=request.downsample.value,
+            )
+        except Exception:  # pragma: no cover — advisory, never fatal
+            return
 
     def _prepare_slice_uncached(
         self, name: str, request: TensorSliceRequestDTO
@@ -501,13 +913,39 @@ class ServerState:
         """Compute one slice from scratch (the P1 cache-miss path)."""
         node = self.get_node(name)
         processing_requested = bool(self.processing and self.processing.has_any_active())
-        if processing_requested:
-            data = self._get_processed_tensor(name)
-        else:
+        if not processing_requested:
             data = node.data
+            self._processing_errors.pop(name, None)
+        elif _is_lazy(node.data):
+            # A lazy/memmap recording cannot run the full-tensor processing
+            # pipeline: CMR / notch / bandpass / spatial-median / z-score each read
+            # the WHOLE array, materialising the entire multi-GB file into RAM and
+            # OOM-killing the single worker (the exact failure lazy serving exists
+            # to avoid — the other lazy guards cover LOD, the windowed read cap, and
+            # the channel-scale, but not this path). Serve the raw windowed read and
+            # surface a non-fatal note instead of crashing. (Windowed lazy
+            # processing is future work — ADR-0011.)
+            data = node.data
+            self._processing_errors[name] = (
+                "processing is unavailable for memory-mapped recordings "
+                "(it would read the whole file into RAM); showing raw data"
+            )
+        else:
+            data = self._get_processed_tensor(name)
         processing_error = self._processing_errors.get(name)
         masked_ids = self.channel_masks.get(name, [])
         if request.view_type == "event_average":
+            if _is_lazy(data):
+                # event_average stacks epochs from across the WHOLE recording (and a
+                # channel mask NaN-fills the full tensor), so it can't be served from
+                # bounded windowed reads — on a lazy/memmap source it would
+                # materialise the entire file into RAM and OOM the worker (it also
+                # returns before the windowed read cap below). Refuse cleanly (→ 400)
+                # instead of crashing. (Opt-in view; windowed support is future work.)
+                raise ValueError(
+                    "event_average is unavailable for memory-mapped recordings "
+                    "(it reads the whole file); it needs an in-memory tensor"
+                )
             # event_average sources from the FULL tensor (not a time-windowed
             # view) since the lag windows are anchored at event onsets that
             # span the recording. apply_slice_request's time/freq windowing
@@ -535,7 +973,11 @@ class ServerState:
         # point budget; bandpass overlays need true sample spacing so they keep
         # the full-rate path (provider withheld).
         lod_provider = None
-        if request.view_type in {"timeseries", "navigator"} and request.bandpass is None:
+        if (
+            request.view_type in {"timeseries", "navigator"}
+            and request.bandpass is None
+            and not _is_lazy(data)  # lazy/memmap: no full-tensor pyramid (Neuroscope2)
+        ):
             lod_provider = lambda: self._get_lod_levels(name, data)  # noqa: E731
         # #2: only the timeseries view z-scores for stacked display; hand it the
         # window-independent per-channel scale so amplitude is stable across pan.
@@ -544,10 +986,32 @@ class ServerState:
             if request.view_type == "timeseries"
             else None
         )
+        # Round 4 #1: a per-tensor view-time offset reads the tensor at the
+        # shared-axis window shifted into ITS clock, then shifts the returned
+        # time coords back — event-aligned day lanes. event_average is exempt
+        # (it anchors on the tensor's own event streams, same clock).
+        offset = float(self.time_offsets.get(name, 0.0))
+        if offset != 0.0:
+            shifted_sel = request.selection.model_copy(
+                update={"time": float(request.selection.time) + offset}
+            )
+            shifted_range = (
+                (float(request.time_range[0]) + offset, float(request.time_range[1]) + offset)
+                if request.time_range is not None
+                else None
+            )
+            request = request.model_copy(
+                update={"selection": shifted_sel, "time_range": shifted_range}
+            )
         sliced = apply_slice_request(
             data, request, processing=None, masked_ids=masked_ids,
             lod_provider=lod_provider, channel_scale=channel_scale,
+            display=self._display_for(name),
         )
+        if offset != 0.0 and "time" in sliced.coords:
+            sliced = sliced.assign_coords(
+                time=np.asarray(sliced.coords["time"].values, dtype=float) - offset
+            )
         # Bandpass is applied inside apply_slice_request (before downsample /
         # zscore); it stashes its provenance here. Pop so it never leaks to
         # the client in the Arrow attrs.
@@ -601,7 +1065,35 @@ class ServerState:
             raise KeyError(
                 f"event stream '{params.event_stream_name}' is not registered"
             )
-        event_times = np.asarray(stream.df[stream.time_col].values, dtype=float)
+        ev_df = stream.df
+        # Persistent pair filter (round-5 retest #1): the average must follow
+        # the SAME subset the agent steps through, not the whole stream.
+        if self.event_filter is not None:
+            ev_df = filter_event_df(
+                self,
+                ev_df,
+                stream.time_col,
+                self.event_filter.get("where"),
+                self.event_filter.get("state"),
+            )
+        event_times = np.asarray(ev_df[stream.time_col].values, dtype=float)
+
+        # Events outside this tensor's time range cannot anchor an epoch —
+        # a day-2 stream on a day-4 tensor silently averaged garbage
+        # (round-5 retest #1). Drop them, and say so when none remain.
+        if "time" in data.coords and data.coords["time"].size > 0:
+            tvals = data.coords["time"].values
+            tmin, tmax = float(tvals[0]), float(tvals[-1])
+            in_range = (event_times >= tmin) & (event_times <= tmax)
+            n_before = int(event_times.size)
+            event_times = event_times[in_range]
+            if n_before > 0 and event_times.size == 0:
+                raise ValueError(
+                    f"all {n_before} events of stream "
+                    f"'{params.event_stream_name}' fall outside this tensor's "
+                    f"time range [{tmin:.1f}, {tmax:.1f}] s — wrong day's "
+                    "stream for this tensor?"
+                )
 
         pre = -float(params.lag_window[0])
         post = float(params.lag_window[1])
@@ -835,15 +1327,95 @@ def tensor_summary(node: TensorNode) -> TensorSummaryDTO:
     )
 
 
+def _attrs_json(data: xr.DataArray) -> dict[str, Any]:
+    """DataArray attrs coerced to JSON-safe values (private ``_`` keys dropped)."""
+
+    def coerce(v: Any) -> Any:
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            return v
+        if isinstance(v, (list, tuple)):
+            return [coerce(x) for x in v]
+        if isinstance(v, dict):
+            return {str(k): coerce(x) for k, x in v.items()}
+        if isinstance(v, np.generic):
+            return v.item()
+        if isinstance(v, np.ndarray):
+            return [coerce(x) for x in v.tolist()]
+        return str(v)
+
+    return {
+        str(k): coerce(v) for k, v in data.attrs.items() if not str(k).startswith("_")
+    }
+
+
 def tensor_meta(node: TensorNode) -> TensorMetaDTO:
     return TensorMetaDTO(
         **tensor_summary(node).model_dump(),
         available_views=available_views(node.data),
         coords=[coord_summary(node.data, dim) for dim in node.data.dims if dim in node.data.coords],
+        attrs=_attrs_json(node.data),
     )
 
 
+def _resolve_rev_future(fut: "asyncio.Future[None]") -> None:
+    """Resolve a long-poll waiter exactly once (publish may race the timeout)."""
+    if not fut.done():
+        fut.set_result(None)
+
+
+def filter_event_df(
+    server_state: "ServerState",
+    df: "pd.DataFrame",
+    time_col: str,
+    where: str | None,
+    state_name: str | None,
+) -> "pd.DataFrame":
+    """Apply the pair event filter (attribute `where` + brainstate `state`).
+
+    ``where`` is a pandas ``DataFrame.query`` expression over the stream's
+    columns; ``state_name`` keeps events whose time falls in that brainstate
+    (code = index into the track's ``state_names``). ValueError → 400 with
+    the reason, so a typo'd column or state is debuggable from the client.
+    Shared by POST /pair/event_step and the event_average slice.
+    """
+    if where:
+        try:
+            df = df.query(where)
+        except Exception as exc:
+            raise ValueError(f"bad where expression {where!r}: {exc}") from None
+    if state_name:
+        bs = server_state.brainstates
+        if bs is None:
+            raise ValueError(
+                "no brainstate track registered — add_track('brainstate', …) first"
+            )
+        names = [n.strip() for n in str(bs.attrs.get("state_names", "")).split(",") if n.strip()]
+        if state_name not in names:
+            raise ValueError(f"unknown state {state_name!r}; states: {names}")
+        code = names.index(state_name)
+        tvals = np.asarray(bs.coords["time"].values, dtype=float)
+        codes = np.asarray(bs.values, dtype=int)
+        if tvals.size == 0:
+            return df.iloc[0:0]
+        ev_t = np.asarray(df[time_col].values, dtype=float)
+        idx = np.clip(np.searchsorted(tvals, ev_t, side="right") - 1, 0, tvals.size - 1)
+        df = df[codes[idx] == code]
+    return df
+
+
 def event_stream_meta(stream: EventStream) -> EventStreamMetaDTO:
+    # An explicit style (detector defaults, add_events(style=…)) is surfaced so
+    # the overlay honours it — even one equal to the defaults (plain red); an
+    # implicit default style is withheld so the frontend falls back to its
+    # distinct per-pin palette.
+    style = None
+    if stream.explicit_style:
+        style = EventStyleDTO(
+            color=stream.style.color,
+            marker=stream.style.marker,
+            line_width=stream.style.line_width,
+            alpha=stream.style.alpha,
+        )
     return EventStreamMetaDTO(
         name=stream.name,
         time_col=stream.time_col,
@@ -851,6 +1423,7 @@ def event_stream_meta(stream: EventStream) -> EventStreamMetaDTO:
         n_events=len(stream),
         time_range=tuple(stream.to_dict()["time_range"]),
         columns=[str(col) for col in stream.df.columns],
+        style=style,
     )
 
 
@@ -964,27 +1537,38 @@ def _apply_bandpass_to_slice(
 def _apply_channel_mask_nan(data: xr.DataArray, masked_ids: list[int]) -> xr.DataArray:
     """Set masked cells to NaN in a tensor with (AP, ML) or (channel,) dims.
 
-    For grid tensors the flat id is ``ap_idx * n_ml + ml_idx``. The mask is
-    broadcast across all leading dims (time, freq, …) so a single (ap, ml)
-    pair gets NaN'd everywhere it appears. Non-spatial tensors pass through.
+    For grid tensors the flat id is ML-major — ``channel = ml_idx * n_ap + ap_idx``
+    — the natural C-order index of the canonical ``(…, ML, AP)`` layout that cogpy
+    serves (see ADR-0012 / `core.schema`). The mask is broadcast across all
+    leading dims (time, freq, …) so a single (ap, ml) pair gets NaN'd everywhere
+    it appears. The (ML, AP) mask is placed onto the data's real axes **by label**
+    so this is robust to dim order (served grids are ``(time, ML, AP)``; some
+    tensors may carry ``(…, AP, ML)``) — a positional reshape would scramble
+    AP↔ML when the order differs. Non-spatial tensors pass through.
     """
     if not masked_ids:
         return data
     if "AP" in data.dims and "ML" in data.dims:
         n_ap = int(data.sizes["AP"])
         n_ml = int(data.sizes["ML"])
-        mask_grid = np.zeros((n_ap, n_ml), dtype=bool)
+        # ML-major: decode fid → (ml, ap); build the mask in (ML, AP) order.
+        mask_ml_ap = np.zeros((n_ml, n_ap), dtype=bool)
         for fid in masked_ids:
-            ap, ml = divmod(int(fid), n_ml)
-            if 0 <= ap < n_ap and 0 <= ml < n_ml:
-                mask_grid[ap, ml] = True
-        if not mask_grid.any():
+            ml, ap = divmod(int(fid), n_ap)
+            if 0 <= ml < n_ml and 0 <= ap < n_ap:
+                mask_ml_ap[ml, ap] = True
+        if not mask_ml_ap.any():
             return data
         arr = np.asarray(data.values, dtype=np.float64)
+        ml_axis = data.dims.index("ML")
+        ap_axis = data.dims.index("AP")
+        # Orient the 2-D mask so its axis 0 lands on the lower-indexed of the two
+        # spatial axes, then reshape into a broadcastable shape on those axes.
+        m = mask_ml_ap if ml_axis < ap_axis else mask_ml_ap.T
         broadcast_shape = [1] * arr.ndim
-        broadcast_shape[data.dims.index("AP")] = n_ap
-        broadcast_shape[data.dims.index("ML")] = n_ml
-        arr = np.where(mask_grid.reshape(broadcast_shape), np.nan, arr)
+        broadcast_shape[min(ml_axis, ap_axis)] = m.shape[0]
+        broadcast_shape[max(ml_axis, ap_axis)] = m.shape[1]
+        arr = np.where(m.reshape(broadcast_shape), np.nan, arr)
         return xr.DataArray(arr, dims=data.dims, coords=data.coords, attrs=data.attrs)
     if "channel" in data.dims:
         n_ch = int(data.sizes["channel"])
@@ -1002,6 +1586,17 @@ def _apply_channel_mask_nan(data: xr.DataArray, masked_ids: list[int]) -> xr.Dat
     return data
 
 
+def _is_lazy(data: xr.DataArray) -> bool:
+    """True when the array is memmap/dask-backed (lazy) rather than in RAM.
+
+    Large .lfp recordings are served as a raw ``np.memmap`` (Neuroscope2 model,
+    marked ``attrs['_lazy_source']``) so only the windowed slice is read from
+    disk; full-tensor operations (the LOD pyramid build, full-recording
+    processing) must be avoided for them. The ``chunks`` check also covers any
+    dask-backed source."""
+    return bool(data.attrs.get("_lazy_source")) or getattr(data, "chunks", None) is not None
+
+
 def apply_slice_request(
     data: xr.DataArray,
     request: TensorSliceRequestDTO,
@@ -1009,6 +1604,7 @@ def apply_slice_request(
     masked_ids: list[int] | None = None,
     lod_provider: Callable[[], list[tuple[int, xr.DataArray]]] | None = None,
     channel_scale: tuple[xr.DataArray, xr.DataArray] | None = None,
+    display: PairDisplayDTO | None = None,
 ) -> xr.DataArray:
     """Apply selection/windowing/downsampling to a tensor.
 
@@ -1016,7 +1612,7 @@ def apply_slice_request(
     channel/AP/ML selection so that CMR and spatial filters see the full array.
 
     ``masked_ids`` is a flat-channel-id list of cells to exclude. For grid
-    (AP, ML) tensors the id is ``ap_idx * n_ml + ml_idx``; for (channel,)
+    tensors the id is ML-major ``ml_idx * n_ap + ap_idx``; for (channel,)
     tensors it's the channel index. The mask is applied AFTER processing
     (so CMR/notch/etc. still see the full grid) but is honoured by the
     downstream FFT and reduction paths via NaN substitution.
@@ -1028,6 +1624,24 @@ def apply_slice_request(
     level instead of enveloping the full-rate window. ``None`` ⇒ full-rate path.
     """
     sliced = data
+
+    # 0. Lazy/memmap source: serve the navigator's whole-session view from the
+    # cheap precomputed strided overview (cli._build_nav_overview) instead of
+    # striding the dask array — which would read the entire file. Other views
+    # read only their (bounded) window straight from the memmap.
+    if request.view_type == "navigator":
+        _overview = data.attrs.get("_nav_overview")
+        if _overview is not None:
+            sliced = _overview
+        elif _is_lazy(data) and "time" in data.dims:
+            # No precomputed overview (e.g. the build failed at load): stride the
+            # source on the fly so the navigator still shows the WHOLE session,
+            # instead of reading its full-session window straight off the memmap and
+            # tripping the windowed read cap below (→ 400) on the one view that must
+            # orient the long file. A strided slice touches only the sampled rows.
+            n_t = int(data.sizes["time"])
+            stride = max(1, n_t // 6_000)  # ~6k points, matching cli._nav_overview
+            sliced = data.isel(time=slice(0, None, stride))
 
     # 1. Window by time + freq first (cheap, reduces data before processing).
     if request.time_range is not None and "time" in sliced.dims:
@@ -1055,6 +1669,38 @@ def apply_slice_request(
     if request.freq_range is not None and "freq" in sliced.dims:
         sliced = sliced.sel(freq=slice(float(request.freq_range[0]), float(request.freq_range[1])))
 
+    # 1a-lazy. A memory-mapped (lazy) recording must NEVER read more than a
+    # bounded window — a view whose effective window is the whole (or a huge
+    # slice of the) recording would materialise the entire file into RAM and
+    # OOM-kill the single worker. Cap the windowed element count here, BEFORE any
+    # read/cast/compute, and fail with a clean 400 ("zoom in") instead. The
+    # navigator was already swapped for its small overview above; normal bounded
+    # windows are far under the cap. (Complemented client-side by bounded zoom.)
+    if _is_lazy(data) and "time" in sliced.dims and int(sliced.size) > MAX_LAZY_WINDOW_CELLS:
+        raise ValueError(
+            f"window too large for a memory-mapped recording "
+            f"({int(sliced.size)} elements > {MAX_LAZY_WINDOW_CELLS}); zoom in"
+        )
+
+    # Materialise the (now bounded) windowed read of a raw int memmap as float32 —
+    # the eager path casts the whole tensor at load; a lazy/memmap source casts
+    # only this window, so every downstream reducer/encoder sees the float dtype
+    # it always has.
+    if _is_lazy(data) and np.issubdtype(sliced.dtype, np.integer):
+        sliced = sliced.astype(np.float32)
+
+    # 1b. Full-resolution safety cap. A downsample=NONE time view returns every
+    # raw sample in the window (full-rate path, LOD bypassed below). Bound the
+    # windowed sample count so the single-worker server can't be made to
+    # materialise/serialise an unbounded un-decimated payload.
+    if request.downsample == DownsampleMethod.NONE and "time" in sliced.dims:
+        window_n = int(sliced.sizes.get("time", 0))
+        if window_n > MAX_FULLRES_SAMPLES:
+            raise ValueError(
+                f"full-resolution window too large: {window_n} samples "
+                f"> {MAX_FULLRES_SAMPLES}; narrow the window"
+            )
+
     # 1a. LOD selection for Tier-0 time views (P2). When the windowed full-rate
     # sample count is much larger than the point budget, re-slice the SAME time
     # window from the coarsest precomputed level that still has >= 2x the budget
@@ -1064,6 +1710,7 @@ def apply_slice_request(
     # docs/design/perf-navigation-plan.md P2.
     if (
         lod_provider is not None
+        and request.downsample != DownsampleMethod.NONE
         and request.view_type in {"timeseries", "navigator"}
         and request.bandpass is None
         and request.max_points is not None
@@ -1414,12 +2061,20 @@ def apply_slice_request(
             # as the same depth×time image as depth_map (ADR-0010 Phase 3).
             sliced = _compute_csd_depth(sliced)
         if "AP" in sliced.dims and "ML" in sliced.dims:
-            # Row-major flatten to a plain (channel,) axis. `.stack` makes a
-            # MultiIndex channel coord which doesn't serialize cleanly, so drop
-            # it and re-key channel to a 0..N integer index (channel = ap*n_ml+ml).
-            stacked = sliced.transpose("time", "AP", "ML").stack(channel=("AP", "ML"))
-            stacked = stacked.drop_vars(["channel", "AP", "ML"], errors="ignore")
-            sliced = stacked.assign_coords(channel=np.arange(stacked.sizes["channel"]))
+            # Flatten the dense grid to a plain (channel,) axis with numpy — a
+            # `.stack` builds a MultiIndex channel coord that doesn't serialize
+            # cleanly and is slower. Canonical ML-major order: channel =
+            # ml*n_ap + ap, the natural C-order of (time, ML, AP). See ADR-0012.
+            g = sliced.transpose("time", "ML", "AP")
+            n_ml = int(g.sizes["ML"])
+            n_ap = int(g.sizes["AP"])
+            vals = np.asarray(g.values).reshape(int(g.sizes["time"]), n_ml * n_ap)
+            sliced = xr.DataArray(
+                vals,
+                dims=("time", "channel"),
+                coords={"time": g.coords["time"].values, "channel": np.arange(n_ml * n_ap)},
+                attrs=dict(g.attrs),
+            )
         if "channel" not in sliced.dims:
             raise ValueError(
                 "raster requires a (time, channel) or (time, AP, ML) tensor; "
@@ -1514,10 +2169,28 @@ def apply_slice_request(
         # (computed once over the full tensor) so amplitude is stable across
         # pan/zoom; fall back to window-local mean/std otherwise.
         _center, _scale = channel_scale if channel_scale is not None else (None, None)
-        sliced = zscore_offset(sliced, offset_scale=3.0, center=_center, scale=_scale)
         prior = list(sliced.attrs.get("display_transforms", []) or [])
+        if display is not None and display.mode == "native":
+            # Agent-selected native-units display (pair friction 2): keep data
+            # units (µV), optional per-channel centering, fixed stacking offset.
+            sliced, used_offset = native_offset(
+                sliced,
+                offset=display.offset,
+                gain=display.gain,
+                center=_center if display.center else None,
+                scale_hint=_scale,
+            )
+            note = f"native_offset(offset={used_offset:g}, gain={display.gain:g})"
+        else:
+            _off = (
+                float(display.offset)
+                if display is not None and display.offset is not None
+                else 3.0
+            )
+            sliced = zscore_offset(sliced, offset_scale=_off, center=_center, scale=_scale)
+            note = f"zscore_offset(scale={_off})"  # float repr: "scale=3.0" (legacy exact)
         sliced = sliced.assign_attrs(
-            {**dict(sliced.attrs), "display_transforms": prior + ["zscore_offset(scale=3.0)"]}
+            {**dict(sliced.attrs), "display_transforms": prior + [note]}
         )
 
     # Bandpass overlay: filter the z-scored, full-rate slice BEFORE
@@ -1539,16 +2212,25 @@ def apply_slice_request(
     return sliced
 
 
-def apply_processing(data: xr.DataArray, params: ProcessingParamsDTO) -> xr.DataArray:
+def apply_processing(
+    data: xr.DataArray,
+    params: ProcessingParamsDTO,
+    masked_ids: list[int] | None = None,
+) -> xr.DataArray:
     """Apply the cogpy processing pipeline to the raw tensor.
 
     Steps (fixed order matching cogpy v2.8):
     CMR → bandpass → notch → spatial median → z-score
+
+    ``masked_ids`` (flat channel ids) are NaN'd immediately before the spatial
+    median so masked/bad channels don't leak into their neighbours' smoothed
+    value. CMR/notch/bandpass deliberately still see the full grid (referencing
+    wants every channel); the masked cells are re-NaN'd downstream so their
+    filled value is discarded.
     """
     from cogpy.preprocess.filtering import (
         bandpassx,
         cmrx,
-        median_spatialx,
         notchesx,
         zscorex,
     )
@@ -1583,8 +2265,14 @@ def apply_processing(data: xr.DataArray, params: ProcessingParamsDTO) -> xr.Data
 
     if params.spatial_median:
         size = int(params.spatial_median_size)
+        # Exclude masked (bad) channels from the spatial smoothing: NaN them
+        # first so the median skips them — both the dense-grid footprint median
+        # and the k-NN graph (spatial_median_graph) are NaN-aware. The masked
+        # cells are re-NaN'd downstream, so their filled value is dropped.
+        if masked_ids:
+            out = _apply_channel_mask_nan(out, masked_ids)
         if "AP" in out.dims and "ML" in out.dims:
-            out = median_spatialx(out, size=size)
+            out = _spatial_median_grid(out, size=size)
         elif "channel" in out.dims:
             # Dense AP×ML lattice → reconstruct-and-smooth fast path; any other
             # geometry (planar x/y, sparse/non-rectangular AP/ML) → positions
@@ -1655,14 +2343,92 @@ def _compute_csd_depth(data: xr.DataArray) -> xr.DataArray:
     )
 
 
-def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
-    """Spatial median for (time, channel) arrays with AP/ML per-channel coords.
+# Cap on the transient element count held by the NaN-aware footprint median's
+# stack-of-shifts (size² copies of the block). Bounds peak RAM regardless of
+# recording length: at size=3 a ~4 M-element block → a 9×4 M×8 B ≈ 288 MB stack.
+_NANMEDIAN_STACK_ELEMS = 36_000_000
 
-    Reconstructs a dense (time, AP, ML) grid, applies median_spatialx,
-    then samples back at original (AP, ML) positions.
+
+def _grid_footprint_nanmedian(
+    arr: np.ndarray, *, size: int, ap_axis: int, ml_axis: int
+) -> np.ndarray:
+    """NaN-skipping ``size×size`` median over two axes, edge-replicated.
+
+    Vectorised stack-of-shifts: matches ``scipy.ndimage.median_filter``
+    (``mode='nearest'``, odd ``size``) when there are no NaNs, but ignores NaN
+    cells in each footprint. scipy's ``median_filter`` is NOT NaN-aware — a
+    single NaN (a masked/bad channel, or a sparse-lattice gap) propagates to
+    every neighbour in its footprint — so masked cells would otherwise leak.
+
+    The ``size²`` shifted copies are stacked per time-chunk (not for the whole
+    recording at once) so peak RAM stays bounded on long tensors: a full-session
+    ``(time, ML, AP)`` grid would otherwise hold a 9× float64 transient.
+    """
+    r = int(size) // 2
+    pad = [(0, 0)] * arr.ndim
+    pad[ap_axis] = (r, r)
+    pad[ml_axis] = (r, r)
+    padded = np.pad(arr, pad, mode="edge")
+    n_ap = arr.shape[ap_axis]
+    n_ml = arr.shape[ml_axis]
+
+    def _median_block(block: np.ndarray) -> np.ndarray:
+        windows = []
+        for d_ap in range(int(size)):
+            for d_ml in range(int(size)):
+                sl = [slice(None)] * block.ndim
+                sl[ap_axis] = slice(d_ap, d_ap + n_ap)
+                sl[ml_axis] = slice(d_ml, d_ml + n_ml)
+                windows.append(block[tuple(sl)])
+        stack = np.stack(windows, axis=0)
+        with warnings.catch_warnings():
+            # All-NaN footprint (every neighbour masked) → NaN, which is correct.
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            return np.nanmedian(stack, axis=0)
+
+    # Chunk along the largest leading (non-spatial) axis — usually time — so the
+    # size²× transient stack is bounded regardless of how long the recording is.
+    lead_axes = [a for a in range(arr.ndim) if a not in (ap_axis, ml_axis)]
+    footprint = int(size) * int(size)
+    if not lead_axes or arr.size * footprint <= _NANMEDIAN_STACK_ELEMS:
+        return _median_block(padded)
+    caxis = max(lead_axes, key=lambda a: arr.shape[a])
+    n = arr.shape[caxis]
+    per_index = max(1, int(arr.size // max(1, n))) * footprint  # stack elems / caxis idx
+    chunk = max(1, int(_NANMEDIAN_STACK_ELEMS // per_index))
+    out = np.empty_like(arr)
+    for lo in range(0, n, chunk):
+        sl = [slice(None)] * arr.ndim
+        sl[caxis] = slice(lo, min(n, lo + chunk))  # padded is unpadded on caxis → 1:1
+        out[tuple(sl)] = _median_block(padded[tuple(sl)])
+    return out
+
+
+def _spatial_median_grid(grid: xr.DataArray, *, size: int) -> xr.DataArray:
+    """Spatial median over (AP, ML), NaN-aware so masked cells don't leak.
+
+    Fast path: cogpy's scipy-backed ``median_spatialx`` when the grid has no
+    NaN. When any cell is NaN (masked channel or sparse gap) it switches to the
+    vectorised NaN-skipping footprint median above, so a bad channel never
+    contaminates its neighbours' smoothed value.
     """
     from cogpy.preprocess.filtering import median_spatialx
 
+    arr = np.asarray(grid.values, dtype=np.float64)
+    if not np.isnan(arr).any():
+        return median_spatialx(grid, size=size)
+    out = _grid_footprint_nanmedian(
+        arr, size=int(size), ap_axis=grid.dims.index("AP"), ml_axis=grid.dims.index("ML")
+    )
+    return xr.DataArray(out, dims=grid.dims, coords=grid.coords, attrs=dict(grid.attrs))
+
+
+def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
+    """Spatial median for (time, channel) arrays with AP/ML per-channel coords.
+
+    Reconstructs a dense (time, AP, ML) grid, applies a NaN-aware spatial
+    median, then samples back at original (AP, ML) positions.
+    """
     sig = data.transpose("time", "channel")
     ap_vals = np.asarray(sig.coords["AP"].values)
     ml_vals = np.asarray(sig.coords["ML"].values)
@@ -1683,7 +2449,7 @@ def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
         coords={"time": sig.coords["time"].values, "AP": ap_u, "ML": ml_u},
         attrs=dict(sig.attrs),
     )
-    grid_f = median_spatialx(grid_x, size=size)
+    grid_f = _spatial_median_grid(grid_x, size=size)
     grid_arr = np.asarray(grid_f.values)
 
     out_vals = np.empty_like(vals)
@@ -1696,7 +2462,7 @@ def _median_spatial_flat(data: xr.DataArray, *, size: int = 3) -> xr.DataArray:
 
 
 def compute_channel_scale(
-    data: xr.DataArray, *, max_samples: int = 200_000
+    data: xr.DataArray, *, max_samples: int = 30_000
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Per-channel display center & scale, estimated ONCE over the full time axis.
 
@@ -1710,14 +2476,37 @@ def compute_channel_scale(
 
     Time is strided to at most ``max_samples`` samples: the percentiles of a
     (locally stationary) LFP channel are well estimated from a subsample, and
-    this caps the one-time cost regardless of tensor length.
+    this caps the one-time cost regardless of tensor length. ``max_samples`` is
+    deliberately modest (30 k ≈ tens of seconds of LFP) — robust percentiles are
+    stable well below that, and this is one of the two full-tensor passes on the
+    session-open critical path (ADR-0011 §0); a larger cap bought nothing but
+    seconds of cold-start latency.
     """
     if "time" not in data.dims:
         raise ValueError("compute_channel_scale requires a 'time' dimension")
     n_time = int(data.sizes["time"])
     if n_time > max_samples:
-        idx = np.unique(np.linspace(0, n_time - 1, max_samples).astype(int))
-        sub = data.isel(time=idx)
+        if _is_lazy(data):
+            # Lazy/memmap: spread the subsample across the WHOLE recording as a few
+            # contiguous blocks. A single contiguous HEAD biases the whole-session
+            # display scale toward the first ~seconds (amplifier settling, or a
+            # channel that only becomes active later) — the "breathing amplitude"
+            # artefact fix #2 exists to prevent, and it disagrees with the eager
+            # path. A handful of evenly-spaced blocks is representative yet still
+            # reads only a few contiguous memmap runs (cheap), not max_samples
+            # fully-scattered rows.
+            n_blocks = 8
+            block = max(1, max_samples // n_blocks)
+            starts = np.unique(
+                np.linspace(0, max(0, n_time - block), n_blocks).astype(int)
+            )
+            idx = np.unique(
+                np.concatenate([np.arange(s, min(s + block, n_time)) for s in starts])
+            )
+            sub = data.isel(time=idx)
+        else:
+            idx = np.unique(np.linspace(0, n_time - 1, max_samples).astype(int))
+            sub = data.isel(time=idx)
     else:
         sub = data
     time_axis = list(sub.dims).index("time")
@@ -1731,13 +2520,97 @@ def compute_channel_scale(
     # Degenerate channels (flat / near-constant IQR): fall back to std, then 1.0,
     # so we never divide by zero or NaN.
     scale = np.where(np.isfinite(scale) & (scale > 0), scale, std)
-    scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
+    # Dead (all-NaN) channels keep a NaN scale: the old 1.0 placeholder
+    # leaked into the native display's robust-median default offset and
+    # biased it toward zero when many channels are dead (D4R round 5 #5 —
+    # "base it on good channels only"). Alive-but-flat channels still get
+    # the 1.0 floor so the z-score never divides by zero; a dead channel's
+    # values are NaN anyway, so a NaN scale changes nothing it renders.
+    alive = np.isfinite(p50)
+    scale = np.where(
+        np.isfinite(scale) & (scale > 0), scale, np.where(alive, 1.0, np.nan)
+    )
     center = np.where(np.isfinite(p50), p50, 0.0)
     non_time_dims = [d for d in sub.dims if d != "time"]
     coords = {d: sub.coords[d] for d in non_time_dims if d in sub.coords}
     center_da = xr.DataArray(center, dims=non_time_dims, coords=coords)
     scale_da = xr.DataArray(scale, dims=non_time_dims, coords=coords)
     return center_da, scale_da
+
+
+def native_offset(
+    data: xr.DataArray,
+    *,
+    offset: float | None = None,
+    gain: float = 1.0,
+    center: xr.DataArray | None = None,
+    scale_hint: xr.DataArray | None = None,
+) -> tuple[xr.DataArray, float]:
+    """Stack channels in NATIVE data units (µV) with a fixed per-row offset.
+
+    The pair-mode alternative to :func:`zscore_offset` (friction 2): traces
+    keep their true amplitudes so they are comparable across depth. Each
+    channel is optionally centered (``center``: per-channel constants, e.g.
+    the robust median from :func:`compute_channel_scale`), multiplied by
+    ``gain``, then offset by ``offset`` data units per display row (row 0 on
+    top, matching the zscore path).
+
+    ``offset=None`` derives a stable default from ``scale_hint`` (the robust
+    per-channel scale): 6× its median × gain — wide enough that typical traces
+    separate without knowing amplitudes in advance. Returns the transformed
+    array and the offset actually used (for provenance/read-back).
+    """
+    spatial = "AP" in data.dims and "ML" in data.dims
+    channel_like = "channel" in data.dims
+
+    out = data
+    if center is not None:
+        out = out - center
+    if gain != 1.0:
+        out = out * gain
+
+    if not (spatial or channel_like):
+        return out, 0.0
+
+    if offset is None:
+        # Dataset-declared taste wins (round 5 #5): an adapter that knows its
+        # signal can pin the stacking with attrs["display_offset"] (data
+        # units) instead of relying on the whole-recording robust scale —
+        # review windows of slow-wave-dominated ECoG read far quieter than
+        # the recording-wide IQR suggests.
+        attr_off = data.attrs.get("display_offset")
+        try:
+            attr_off = float(attr_off) if attr_off is not None else None
+        except (TypeError, ValueError):
+            attr_off = None
+        if attr_off is not None and attr_off > 0:
+            offset = attr_off * float(gain)
+    if offset is None:
+        base = None
+        if scale_hint is not None:
+            base = float(np.nanmedian(np.asarray(scale_hint.values, dtype=float)))
+        if (base is None or not np.isfinite(base) or base <= 0) and "time" in data.dims:
+            base = float(np.nanmedian(np.asarray(data.std(dim="time").values, dtype=float)))
+        if base is None or not np.isfinite(base) or base <= 0:
+            base = 1.0
+        # ~2× the robust per-channel scale: tight enough that LFP sharp waves
+        # keep visible amplitude (6× flattened real LFP to hairlines — D4R
+        # retest 2026-12-01), loose enough that typical traces don't collide.
+        offset = 2.0 * base * float(gain)
+
+    stacked = out.stack(channel=("AP", "ML")) if spatial else out
+    n_ch = int(stacked.sizes["channel"])
+    ranks = np.arange(n_ch, dtype=float)
+    offsets = (n_ch - 1 - ranks) * float(offset)
+    offset_da = xr.DataArray(
+        offsets, coords={"channel": stacked.coords["channel"]}, dims=["channel"]
+    )
+    stacked = stacked + offset_da
+
+    out = stacked
+    if spatial:
+        out = out.unstack("channel").transpose(*data.dims)
+    return out, float(offset)
 
 
 def zscore_offset(

@@ -194,6 +194,39 @@ export function slotKey(slot: ViewSlot): string {
   return slot.slotId ?? slot.viewId;
 }
 
+/** Sum of a slot set's width, counting each region once (slots sharing a
+ *  region — e.g. spatial_map/depth_map — are mutually exclusive alternatives,
+ *  not neighbours, so their fractions must not double-count). */
+function regionWidth(slots: readonly ViewSlot[]): number {
+  const byRegion = new Map<string, number>();
+  for (const s of slots) {
+    byRegion.set(s.region, Math.max(byRegion.get(s.region) ?? 0, s.widthFraction));
+  }
+  let sum = 0;
+  for (const w of byRegion.values()) sum += w;
+  return sum;
+}
+
+/**
+ * Flex-basis (%) for an ACTIVE slot: its designed fraction, scaled up to
+ * reclaim the width of hidden siblings in the same row. A row whose other
+ * slots are toggled off (e.g. an agent pins only the timeseries via
+ * `set_views`) no longer strands its empty columns — the lone visible view
+ * fills the row. Deliberate under-full rows (the 0.6-wide event row) keep
+ * their designed width because scaling is relative to the row's own total,
+ * and the result is capped at 100%.
+ */
+export function slotBasisPct(
+  row: ViewRow,
+  slot: ViewSlot,
+  activeViewIds: ReadonlySet<string>,
+): number {
+  const total = regionWidth(row.slots);
+  const visible = regionWidth(row.slots.filter((s) => activeViewIds.has(s.viewId)));
+  if (!(visible > 0) || !(total > 0)) return slot.widthFraction * 100;
+  return Math.min(slot.widthFraction * (total / visible), 1) * 100;
+}
+
 /**
  * The selectable grid layouts (docs/design/panel-layout-redesign.md). Keyed by
  * `GridLayoutId` (appStore). `ViewGrid` renders `GRID_LAYOUTS[gridLayout]`; the

@@ -31,6 +31,14 @@ export type HeatmapGestureOptions = {
   /** Called on single click (not drag) */
   onSelectX?: (x: number) => void;
   onSelectY?: (y: number) => void;
+  /**
+   * Called on single click with BOTH coords at once. When provided it takes
+   * precedence over onSelectX/onSelectY — use it where the two axes must be
+   * committed atomically (the spectrogram: a click sets time AND freq, and
+   * splitting them into two commits lets the time round-trip's echo revert
+   * the just-set freq, so the freq cursor "doesn't stick").
+   */
+  onSelectXY?: (x: number, y: number) => void;
   /** Called when X range changes (e.g. for syncing navigator) */
   onXRangeChange?: (range: [number, number]) => void;
   /**
@@ -68,7 +76,7 @@ export type HeatmapGestureResult = {
 // ── Hook ─────────────────────────────────────────────────────────────────────
 
 export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureResult {
-  const { canvasRef, xRange, yRange, onSelectX, onSelectY, onXRangeChange, externalXRange, yLog } = opts;
+  const { canvasRef, xRange, yRange, onSelectX, onSelectY, onSelectXY, onXRangeChange, externalXRange, yLog } = opts;
 
   const [xMin, xMax] = xRange;
   const [yMin, yMax] = yRange;
@@ -122,9 +130,11 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
   // Stable callback refs
   const onSelectXRef = useRef(onSelectX);
   const onSelectYRef = useRef(onSelectY);
+  const onSelectXYRef = useRef(onSelectXY);
   const onXRangeChangeRef = useRef(onXRangeChange);
   useEffect(() => { onSelectXRef.current = onSelectX; });
   useEffect(() => { onSelectYRef.current = onSelectY; });
+  useEffect(() => { onSelectXYRef.current = onSelectXY; });
   useEffect(() => { onXRangeChangeRef.current = onXRangeChange; });
 
   // ── Gesture layer ──────────────────────────────────────────────────────────
@@ -140,6 +150,10 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
 
     type DragState = {
       active: boolean;
+      /** This gesture box-zooms (vs pans). Set at mousedown by XOR-ing the
+       *  primary tool with the Shift key, so pan + box-zoom are both always
+       *  reachable — neither is a mode. Mirrors the timeseries view. */
+      boxZoom: boolean;
       startX: number;
       startY: number;
       moved: boolean;
@@ -147,9 +161,12 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
       startVP: HeatmapViewport;
     };
     const drag: DragState = {
-      active: false, startX: 0, startY: 0, moved: false,
+      active: false, boxZoom: false, startX: 0, startY: 0, moved: false,
       rect: new DOMRect(), startVP: viewportRef.current,
     };
+
+    // Whichever drag tool is primary, holding Shift gives the other one.
+    const isBoxZoom = (shift: boolean) => (toolRef.current === "zoom") !== shift;
 
     const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
@@ -184,7 +201,8 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
       drag.startX = e.clientX;
       drag.startY = e.clientY;
       drag.startVP = { ...viewportRef.current };
-      if (toolRef.current === "pan") {
+      drag.boxZoom = isBoxZoom(e.shiftKey);
+      if (!drag.boxZoom) {
         canvas.style.cursor = "grabbing";
       } else {
         selBox.style.display = "block";
@@ -202,7 +220,7 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
       if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
       if (!drag.moved) return;
 
-      if (toolRef.current === "pan") {
+      if (!drag.boxZoom) {
         const vp = drag.startVP;
         const r = drag.rect;
         const dxFrac = -dx / r.width;
@@ -232,7 +250,7 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
     const onMouseUp = (e: MouseEvent) => {
       if (!drag.active || e.button !== 0) return;
       drag.active = false;
-      canvas.style.cursor = toolRef.current === "pan" ? "grab" : "crosshair";
+      canvas.style.cursor = isBoxZoom(false) ? "crosshair" : "grab";
       selBox.style.display = "none";
 
       // Click vs. drag. Pan: any real move (>3px, drag.moved) pans, so only a
@@ -242,16 +260,22 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
       const upDx = Math.abs(e.clientX - drag.startX);
       const upDy = Math.abs(e.clientY - drag.startY);
       const isClick =
-        toolRef.current === "pan" ? !drag.moved : upDx <= CLICK_SLOP && upDy <= CLICK_SLOP;
+        !drag.boxZoom ? !drag.moved : upDx <= CLICK_SLOP && upDy <= CLICK_SLOP;
       if (isClick) {
-        // Click — select coordinates
+        // Click — select coordinates. Prefer the atomic both-axes callback
+        // (one commit for time+freq) when present; otherwise fall back to the
+        // independent per-axis callbacks.
         const c = pxToCoords(e.clientX, e.clientY, viewportRef.current);
-        if (Number.isFinite(c.x)) onSelectXRef.current?.(c.x);
-        if (Number.isFinite(c.y)) onSelectYRef.current?.(c.y);
+        if (onSelectXYRef.current && Number.isFinite(c.x) && Number.isFinite(c.y)) {
+          onSelectXYRef.current(c.x, c.y);
+        } else {
+          if (Number.isFinite(c.x)) onSelectXRef.current?.(c.x);
+          if (Number.isFinite(c.y)) onSelectYRef.current?.(c.y);
+        }
         return;
       }
 
-      if (toolRef.current === "zoom") {
+      if (drag.boxZoom) {
         const vp = drag.startVP;
         const dx = Math.abs(e.clientX - drag.startX);
         const dy = Math.abs(e.clientY - drag.startY);
@@ -339,7 +363,7 @@ export function useHeatmapGestures(opts: HeatmapGestureOptions): HeatmapGestureR
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
     canvas.addEventListener("wheel", onWheel, { passive: false });
-    canvas.style.cursor = toolRef.current === "pan" ? "grab" : "crosshair";
+    canvas.style.cursor = isBoxZoom(false) ? "crosshair" : "grab";
 
     return () => {
       canvas.removeEventListener("mousedown", onMouseDown);

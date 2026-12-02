@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from tensorscope.core.events import EventRegistry, EventStream
 from tensorscope.core.probe_layout import ProbeLayout
 from tensorscope.server.models import ApiErrorDTO
 from tensorscope.server.routers import brainstates as brainstates_router_mod
-from tensorscope.server.routers import dag, event_review, events, layout, masks, pipeline, probe_layout as probe_layout_router_mod, processing, selection, state, stream, tensors, tensors_v2, tracks as tracks_router_mod, transforms, viewport
+from tensorscope.server.routers import dag, event_review, events, layout, masks, pair, pipeline, probe_layout as probe_layout_router_mod, processing, selection, state, stream, tensors, tensors_v2, tracks as tracks_router_mod, transforms, viewport
 from tensorscope.server.session import SESSION_COOKIE_NAME, SessionManager
 from tensorscope.server.state import ServerState, create_server_state
 
@@ -76,6 +77,7 @@ def create_app(
         dataset_dir=dataset_dir,
     )
     app = FastAPI(title=title, version="0.2.0")
+    base_state.pair_mode = bool(pair_mode)
     app.state.session_manager = SessionManager(base_state, pair_mode=pair_mode)
     app.state.pair_mode = pair_mode
 
@@ -85,6 +87,7 @@ def create_app(
     app.include_router(tensors.router, prefix="/api/v1")
     app.include_router(selection.router, prefix="/api/v1")
     app.include_router(viewport.router, prefix="/api/v1")
+    app.include_router(pair.router, prefix="/api/v1")
     app.include_router(layout.router, prefix="/api/v1")
     app.include_router(events.router, prefix="/api/v1")
     app.include_router(event_review.router, prefix="/api/v1")
@@ -123,17 +126,24 @@ def create_app(
     return app
 
 
+_ERROR_LOG = logging.getLogger("tensorscope.api.errors")
+
+
 def register_error_handlers(app: FastAPI) -> None:
     """Install structured error handlers."""
 
     @app.exception_handler(KeyError)
-    async def handle_key_error(_: Request, exc: KeyError) -> JSONResponse:
+    async def handle_key_error(request: Request, exc: KeyError) -> JSONResponse:
         payload = ApiErrorDTO(code="not_found", message=str(exc), details=None)
+        _ERROR_LOG.info("404 %s %s: %s", request.method, request.url.path, exc)
         return JSONResponse(status_code=404, content=payload.model_dump())
 
     @app.exception_handler(ValueError)
-    async def handle_value_error(_: Request, exc: ValueError) -> JSONResponse:
+    async def handle_value_error(request: Request, exc: ValueError) -> JSONResponse:
         payload = ApiErrorDTO(code="invalid_request", message=str(exc), details=None)
+        # The access log only shows "400 Bad Request" — without this line the
+        # reason never reaches the server log (D4R pair review, 2026-12-01).
+        _ERROR_LOG.warning("400 %s %s: %s", request.method, request.url.path, exc)
         return JSONResponse(status_code=400, content=payload.model_dump())
 
 

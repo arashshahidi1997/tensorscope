@@ -105,6 +105,17 @@ type AppStore = {
    */
   tsFirstChannel: number;
   /**
+   * Agent-chosen visible timeseries rows (pair mode, friction 3): flat
+   * channel ids in display order, pushed by the pairing agent via
+   * `PUT /pair/channels`. When non-null it replaces the tsFirstChannel
+   * paging window entirely; null ⇒ default paging.
+   */
+  pairChannels: number[] | null;
+  /** Agent-set per-row height weights (row id → flex-grow), pair layout. */
+  laneWeights: Record<string, number>;
+  /** Timeseries x-tick mode: "event" = t − cursor (0 = stepped event). */
+  timeAxisMode: "absolute" | "event";
+  /**
    * "Focus on one channel" mode for the timeseries + spectrogram_live
    * views. When non-null, both views slice with ap_range/ml_range
    * restricted to this single cell — the reviewer clicked a spatial
@@ -120,6 +131,11 @@ type AppStore = {
    * (not per-panel) so `useWorkspaceData` can gate the raster slice fetch on it.
    */
   timeseriesDisplayMode: "traces" | "raster";
+  /** Channel-masking mode (ADR-0012 / NeuroScope2-style). When ON, clicking a
+   *  spatial cell or a timeseries channel toggles its mask (instead of focusing /
+   *  setting the cursor), row/col blobs appear on the spatial map, and masked
+   *  channels are hidden from the timeseries. */
+  maskingMode: boolean;
   workspaceObjects: WorkspaceObject[];
   setWorkspaceObjects: (objs: WorkspaceObject[]) => void;
   setObjectVisible: (id: string, visible: boolean) => void;
@@ -137,6 +153,7 @@ type AppStore = {
   setLayoutDraft: (value: LayoutDTO) => void;
   setTheme: (value: ThemeId) => void;
   toggleBrainstateOverlay: () => void;
+  toggleMaskingMode: () => void;
   /** Flip a context-track lane's visibility (defaults to visible). */
   toggleTrackVisible: (name: string) => void;
   setPsdFmax: (value: number) => void;
@@ -158,6 +175,7 @@ type AppStore = {
    */
   scrollChannels: (delta: number, total: number, nVisible: number) => void;
   setTsFirstChannel: (idx: number) => void;
+  setPairChannels: (channels: number[] | null) => void;
   /** Enter / leave focus-channel mode. Pass `null` to clear. */
   setFocusChannel: (coord: { ap: number; ml: number } | null) => void;
   setTimeseriesDisplayMode: (mode: "traces" | "raster") => void;
@@ -210,6 +228,7 @@ export const useAppStore = create<AppStore>((set) => ({
   trackVisibility: {},
   timeseriesDisplayMode: "traces",
   setTimeseriesDisplayMode: (mode) => set({ timeseriesDisplayMode: mode }),
+  maskingMode: false,
   setSelectedTensor: (value) =>
     set((s) =>
       // In multi-probe mode the per-slot tensor map + fixed layout are the
@@ -260,6 +279,7 @@ export const useAppStore = create<AppStore>((set) => ({
     set({ theme: value });
   },
   toggleBrainstateOverlay: () => set((s) => ({ brainstateOverlay: !s.brainstateOverlay })),
+  toggleMaskingMode: () => set((s) => ({ maskingMode: !s.maskingMode })),
   toggleTrackVisible: (name) =>
     set((s) => ({
       // Missing key = visible, so the first toggle hides it.
@@ -301,6 +321,16 @@ export const useAppStore = create<AppStore>((set) => ({
   setBandCustom: (lo, hi) => set({ bandCustom: [lo, hi] }),
   tsFirstChannel: 0,
   setTsFirstChannel: (idx) => set({ tsFirstChannel: Math.max(0, Math.floor(idx)) }),
+  pairChannels: null,
+  laneWeights: {},
+  timeAxisMode: "absolute",
+  setPairChannels: (channels) =>
+    set({
+      pairChannels:
+        channels && channels.length > 0
+          ? channels.map((c) => Math.max(0, Math.floor(c)))
+          : null,
+    }),
   scrollChannels: (delta, total, nVisible) =>
     set((s) => {
       const maxStart = Math.max(0, total - nVisible);

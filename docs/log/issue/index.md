@@ -1,6 +1,24 @@
 # Issue
 
-## open (9)
+## open (12)
+
+[**[from pixecog] pair-mode round-2 asks — real-session pair exploration (D4R)**](issue-arash-20261202-014340-131072.md){ .note-card-title }
+
+<small>**created:** 2026-12-02 · **status:** open</small>
+
+---
+
+[**[from pixecog] pair-mode frictions — agentic pair exploration asks (D4R)**](issue-arash-20261201-212903-584060.md){ .note-card-title }
+
+<small>**created:** 2026-12-01 · **status:** open · **tags:** [pair, incoming, ux]</small>
+
+---
+
+[**Spindle-validation review workflow — TensorScope feature gaps vs Neuroscope2**](issue-arash-20260511-182119-502518.md){ .note-card-title }
+
+<small>**created:** 2026-05-11 · **status:** open · **tags:** [issue, ux, events, review-workflow]</small>
+
+---
 
 [**issue**](issue-arash-20260510-111746-938324.md){ .note-card-title }
 
