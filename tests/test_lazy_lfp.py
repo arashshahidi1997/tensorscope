@@ -219,3 +219,86 @@ def test_lazy_navigator_falls_back_without_overview() -> None:
         assert len(state.tensor_slice_v2_bytes("signal", nav)) > 0
     finally:
         os.unlink(path)
+
+
+def _plain_memmap_tensor(mode: str = "r", n_t: int = 500_000, n_ch: int = 16):
+    """A (time, channel) DataArray over a raw int16 memmap opened with ``mode``,
+    WITHOUT the ``_lazy_source`` marker — what a non-CLI loader might hand over.
+    16 MB on disk by default."""
+    path = tempfile.mktemp(suffix=".dat")
+    mm = np.memmap(path, dtype="int16", mode="w+", shape=(n_t, n_ch))
+    mm[::997] = 7
+    mm.flush()
+    del mm
+    data = np.memmap(path, dtype="int16", mode=mode).reshape(n_t, n_ch)
+    tensor = xr.DataArray(
+        data, dims=("time", "channel"),
+        coords={"time": np.arange(n_t) / FS, "channel": np.arange(n_ch)},
+        attrs={"fs": FS},
+    )
+    return tensor, path
+
+
+def _new_sessions_peak_bytes(state, n: int = 3) -> tuple[list, int]:
+    """Create ``n`` non-pair sessions through the real SessionManager path and
+    return (their states, tracemalloc peak bytes during creation)."""
+    import tracemalloc
+
+    from tensorscope.server.session import SessionManager
+
+    sm = SessionManager(state, pair_mode=False)
+    tracemalloc.start()
+    try:
+        states = [sm.get_or_create(None)[1] for _ in range(n)]
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return states, peak
+
+
+def test_non_pair_sessions_share_unmarked_readonly_memmap() -> None:
+    """Regression: non-``--pair`` sessions are built by ``deepcopy(template_state)``.
+    A read-only memmap-backed tensor must be shared even when it lacks the
+    ``_lazy_source`` marker — previously each session re-read the whole file into
+    RAM (measured +340 MB/session for a 256 MB memmap)."""
+    tensor, path = _plain_memmap_tensor(mode="r")
+    try:
+        state = create_server_state(tensor, tensor_name="signal")
+        src = state.app_state.tensors.get("signal").data
+        assert isinstance(src.data, np.memmap)
+
+        states, peak = _new_sessions_peak_bytes(state)
+        for s in states:
+            clone = s.app_state.tensors.get("signal").data
+            assert clone is src
+            assert np.shares_memory(clone.data, src.data)
+        # 3 materialising copies would allocate >= 3 x 16 MB; sharing allocates ~0.
+        assert peak < 4 * 2**20, f"session creation allocated {peak / 2**20:.1f} MB"
+    finally:
+        os.unlink(path)
+
+
+def test_non_pair_sessions_share_marked_lazy_memmap_ram_bound() -> None:
+    """RAM-bound companion to the identity test above, through SessionManager."""
+    tensor, path = _lazy_grid_tensor()  # ~9.6 MB int16 memmap + small overview
+    try:
+        state = create_server_state(tensor, tensor_name="signal")
+        _, peak = _new_sessions_peak_bytes(state)
+        assert peak < 4 * 2**20, f"session creation allocated {peak / 2**20:.1f} MB"
+    finally:
+        os.unlink(path)
+
+
+def test_writable_memmap_still_deep_copied_per_session() -> None:
+    """The read-only carve-out must not share WRITABLE memmaps: a session that
+    could mutate the buffer keeps its own copy (per-session isolation)."""
+    tensor, path = _plain_memmap_tensor(mode="r+", n_t=10_000)
+    try:
+        state = create_server_state(tensor, tensor_name="signal")
+        src = state.app_state.tensors.get("signal").data
+        states, _ = _new_sessions_peak_bytes(state, n=1)
+        clone = states[0].app_state.tensors.get("signal").data
+        assert clone is not src
+        assert not np.shares_memory(clone.data, src.data)
+    finally:
+        os.unlink(path)

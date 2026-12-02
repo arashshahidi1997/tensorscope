@@ -7,14 +7,34 @@ No UI dependencies — Pydantic is used for validation and API serialization.
 
 from __future__ import annotations
 
+import mmap
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import xarray as xr
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = ["TensorNode", "TensorRegistry", "SelectionState", "Viewport", "TensorScopeState"]
+
+
+def _is_readonly_memmap_backed(data: xr.DataArray) -> bool:
+    """True when ``data`` wraps a read-only buffer that lives in an ``np.memmap``.
+
+    Inspects the Variable's raw backing array (never ``data.values``, which could
+    trigger a load for lazily-indexed backends) and walks its ``.base`` chain, so
+    reshapes/views/``np.asarray`` wrappers of a memmap are recognised too.
+    """
+    arr = getattr(data.variable, "_data", None)
+    if not isinstance(arr, np.ndarray) or arr.flags.writeable:
+        return False
+    node: Any = arr
+    while node is not None:
+        if isinstance(node, (np.memmap, mmap.mmap)):
+            return True
+        node = getattr(node, "base", None)
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +76,19 @@ class TensorNode:
         sessions can safely share the SAME DataArray. Copy the lightweight fields
         and share ``data`` by reference for lazy sources; eager (in-RAM) tensors
         keep the normal deep copy so per-session isolation is unchanged.
+
+        A *read-only* memmap-backed array is shared even WITHOUT the
+        ``_lazy_source`` marker (any loader other than ``cli._load_lfp`` that
+        hands over an ``np.memmap``): cloning it would materialise the file per
+        session just the same, and a read-only buffer cannot be mutated by a
+        session anyway. Writable memmaps keep the deep copy (isolation first).
         """
         data = self.data
-        is_lazy = bool(data.attrs.get("_lazy_source")) or getattr(data, "chunks", None) is not None
+        is_lazy = (
+            bool(data.attrs.get("_lazy_source"))
+            or getattr(data, "chunks", None) is not None
+            or _is_readonly_memmap_backed(data)
+        )
         node = TensorNode(
             name=self.name,
             data=data if is_lazy else deepcopy(data, memo),
