@@ -10,7 +10,7 @@ import pytest
 import xarray as xr
 from fastapi.testclient import TestClient
 
-from tensorscope.core.events import EventStream
+from tensorscope.core.events import EventStream, EventStyle
 from tensorscope.core.state import TensorNode, TensorRegistry
 from tensorscope.pairing import PairContext
 from tensorscope.pairing.wire import (
@@ -648,3 +648,37 @@ def test_add_events_start_end_col_rename() -> None:
     assert float(rec["t_end"]) == pytest.approx(0.35)
     with pytest.raises(ValueError, match="start_col/end_col"):
         ctx.add_events("bad", df, start_col="nope")
+
+
+def test_event_stream_style_surfaced_only_when_explicit() -> None:
+    """D4R follow-up: add_events(style=…) colours must reach the frontend.
+
+    An explicit style — even one equal to the EventStyle defaults, e.g. plain
+    red — is surfaced on the stream meta; a stream registered without a style
+    reports ``style: null`` so the frontend keeps its per-pin palette.
+    """
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    df = pd.DataFrame({"event_id": [1], "t": [0.3]})
+
+    ctx.add_events("ripples", df, style={"color": "#ff0000"})  # == default color
+    ctx.add_events("spindles", df, style={"color": "#00aa44", "alpha": 0.5})
+    ctx.add_events("unstyled", df)
+
+    metas = {s["name"]: s for s in client.get("/api/v1/events").json()}
+    assert metas["ripples"]["style"]["color"] == "#ff0000"
+    assert metas["spindles"]["style"]["color"] == "#00aa44"
+    assert metas["spindles"]["style"]["alpha"] == pytest.approx(0.5)
+    assert metas["unstyled"]["style"] is None
+
+
+def test_event_stream_style_explicitness_survives_roundtrip() -> None:
+    """to_dict/from_dict preserve whether a style was explicitly given."""
+    df = pd.DataFrame({"event_id": [1], "t": [0.3]})
+    styled = EventStream("styled", df, style=EventStyle(color="#123456"))
+    bare = EventStream("bare", df)
+
+    styled2 = EventStream.from_dict(styled.to_dict())
+    bare2 = EventStream.from_dict(bare.to_dict())
+    assert styled2.explicit_style and styled2.style.color == "#123456"
+    assert not bare2.explicit_style

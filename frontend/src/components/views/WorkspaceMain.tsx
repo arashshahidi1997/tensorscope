@@ -460,7 +460,10 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
   // PSD-lock-to-event derivation that consumes them); only the derived
   // colour map + first-stream helper hang off them here.
   const firstEventStream = eventStreamsList[0] ?? null;
-  const streamColorsMap = useMemo(() => buildStreamColorMap(pinnedStreams), [pinnedStreams]);
+  const streamColorsMap = useMemo(
+    () => buildStreamColorMap(pinnedStreams, eventStreamsList),
+    [pinnedStreams, eventStreamsList],
+  );
 
   const coincidentTimes = useMemo<number[]>(() => {
     if (pinnedStreams.length < 2) return [];

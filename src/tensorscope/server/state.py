@@ -33,6 +33,7 @@ from tensorscope.server.models import (
     ElectrodeDTO,
     ElectrodeLayoutDTO,
     EventStreamMetaDTO,
+    EventStyleDTO,
     LayoutDTO,
     PairDisplayDTO,
     PairUiDTO,
@@ -1037,6 +1038,18 @@ def tensor_meta(node: TensorNode) -> TensorMetaDTO:
 
 
 def event_stream_meta(stream: EventStream) -> EventStreamMetaDTO:
+    # An explicit style (detector defaults, add_events(style=…)) is surfaced so
+    # the overlay honours it — even one equal to the defaults (plain red); an
+    # implicit default style is withheld so the frontend falls back to its
+    # distinct per-pin palette.
+    style = None
+    if stream.explicit_style:
+        style = EventStyleDTO(
+            color=stream.style.color,
+            marker=stream.style.marker,
+            line_width=stream.style.line_width,
+            alpha=stream.style.alpha,
+        )
     return EventStreamMetaDTO(
         name=stream.name,
         time_col=stream.time_col,
@@ -1044,6 +1057,7 @@ def event_stream_meta(stream: EventStream) -> EventStreamMetaDTO:
         n_events=len(stream),
         time_range=tuple(stream.to_dict()["time_range"]),
         columns=[str(col) for col in stream.df.columns],
+        style=style,
     )
 
 

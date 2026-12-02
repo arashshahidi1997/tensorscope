@@ -177,7 +177,10 @@ function App() {
     [eventsByStream, eventFilters],
   );
 
-  const streamColors = useMemo(() => buildStreamColorMap(pinnedStreams), [pinnedStreams]);
+  const streamColors = useMemo(
+    () => buildStreamColorMap(pinnedStreams, eventStreams),
+    [pinnedStreams, eventStreams],
+  );
 
   // Union of event times that have a coincident counterpart in any other
   // pinned stream — fed to the timeseries view for the ringed glyph.

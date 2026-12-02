@@ -37,6 +37,11 @@ class EventStream:
         self.name = str(name)
         self.time_col = str(time_col)
         self.id_col = str(id_col)
+        # Explicitness matters downstream: only an explicitly-given style is
+        # surfaced over the wire (even one equal to the defaults, e.g. plain
+        # red) — a defaulted style lets the frontend pick distinct palette
+        # hues per pinned stream instead.
+        self.explicit_style = style is not None
         self.style = style or EventStyle()
         self.df = df.copy().sort_values(self.time_col).reset_index(drop=True)
 
@@ -87,7 +92,9 @@ class EventStream:
                 "marker": self.style.marker,
                 "alpha": self.style.alpha,
                 "line_width": self.style.line_width,
-            },
+            }
+            if self.explicit_style
+            else None,
         }
 
     @classmethod
@@ -107,10 +114,16 @@ class EventStream:
                 df[col] = []
 
         style_payload = payload.get("style") or {}
-        style = EventStyle(
-            color=str(style_payload.get("color", EventStyle.color)),
-            marker=str(style_payload.get("marker", EventStyle.marker)),
-            line_width=float(style_payload.get("line_width", EventStyle.line_width)),
-            alpha=float(style_payload.get("alpha", EventStyle.alpha)),
+        # No style in the payload ⇒ the stream round-trips as implicitly
+        # styled (style=None), preserving `explicit_style` across export/import.
+        style = (
+            EventStyle(
+                color=str(style_payload.get("color", EventStyle.color)),
+                marker=str(style_payload.get("marker", EventStyle.marker)),
+                line_width=float(style_payload.get("line_width", EventStyle.line_width)),
+                alpha=float(style_payload.get("alpha", EventStyle.alpha)),
+            )
+            if style_payload
+            else None
         )
         return cls(name, df, time_col=time_col, id_col=id_col, style=style)

@@ -63,6 +63,13 @@ export type PairUiDTO = {
   display: Record<string, { mode: string; offset: number | null; gain: number; center: boolean }>;
 };
 
+export type EventStyleDTO = {
+  color: string;
+  marker: string;
+  line_width: number;
+  alpha: number;
+};
+
 export type EventStreamMetaDTO = {
   name: string;
   time_col: string;
@@ -70,6 +77,10 @@ export type EventStreamMetaDTO = {
   n_events: number;
   time_range: [number | null, number | null];
   columns: string[];
+  /** Explicit stream style (detectors, add_events(style=…)); absent/null when
+   *  the stream was registered without one — the overlay then palette-colors
+   *  it by pin order. */
+  style?: EventStyleDTO | null;
 };
 
 export type EventRecordDTO = {

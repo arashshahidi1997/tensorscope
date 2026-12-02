@@ -190,6 +190,15 @@ class TensorMetaDTO(TensorSummaryDTO):
     attrs: dict[str, Any] = Field(default_factory=dict)
 
 
+class EventStyleDTO(BaseModel):
+    """Visual styling for an event stream (mirrors core EventStyle)."""
+
+    color: str
+    marker: str
+    line_width: float
+    alpha: float
+
+
 class EventStreamMetaDTO(BaseModel):
     """Event stream metadata."""
 
@@ -199,6 +208,11 @@ class EventStreamMetaDTO(BaseModel):
     n_events: int = Field(ge=0)
     time_range: tuple[float | None, float | None]
     columns: list[str]
+    # Only set when the stream carries an EXPLICIT style (detector defaults,
+    # add_events(style=…)); a stream left on the default EventStyle() omits it
+    # so the frontend keeps assigning distinct palette hues by pin order
+    # instead of painting every unstyled stream the same default red.
+    style: EventStyleDTO | None = None
 
 
 class EventRecordDTO(BaseModel):
