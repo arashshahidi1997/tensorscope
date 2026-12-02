@@ -874,6 +874,11 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
       <EventAverageView
         tensorName={selectedTensor}
         eventStreams={stateQuery.data?.events ?? []}
+        tensorTimeRange={
+          typeof timeCoord?.min === "number" && typeof timeCoord?.max === "number"
+            ? [timeCoord.min, timeCoord.max]
+            : null
+        }
       />
     );
   }

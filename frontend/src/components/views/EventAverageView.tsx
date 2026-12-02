@@ -27,6 +27,8 @@ type EventAverageViewProps = {
   tensorName: string | null;
   /** Streams already known to the session (StateDTO.events). */
   eventStreams: EventStreamMetaDTO[];
+  /** Active tensor's [tmin, tmax] (s), when known — gates disjoint streams. */
+  tensorTimeRange?: [number, number] | null;
 };
 
 const AGGREGATES: EventAverageAggregate[] = ["mean", "median", "snr", "std"];
@@ -40,7 +42,7 @@ function selectVisibleSeries<T>(series: T[]): T[] {
   return Array.from({ length: N_VISIBLE }, (_, i) => series[Math.floor(i * step)]);
 }
 
-export function EventAverageView({ tensorName, eventStreams }: EventAverageViewProps) {
+export function EventAverageView({ tensorName, eventStreams, tensorTimeRange }: EventAverageViewProps) {
   const defaultStream = eventStreams[0]?.name ?? null;
   const [streamName, setStreamName] = useState<string | null>(defaultStream);
   const [pre, setPre] = useState(1.0);
@@ -69,7 +71,20 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
   }, [activeStreamName]);
 
   const validLag = pre > 0 && post > 0;
-  const ready = tensorName && streamName && validLag;
+  // A stream whose events all live outside this tensor's time range (another
+  // day's stream in a multi-session workspace) can never average here — the
+  // server would 400 every time, and each invalidation re-fired the request
+  // (D4R: 24 identical 400s per day-lanes run). Don't query; say why instead.
+  const streamMeta = eventStreams.find((s) => s.name === streamName) ?? null;
+  const streamDisjoint = Boolean(
+    tensorTimeRange &&
+      streamMeta &&
+      typeof streamMeta.time_range?.[0] === "number" &&
+      typeof streamMeta.time_range?.[1] === "number" &&
+      (streamMeta.time_range[1] < tensorTimeRange[0] ||
+        streamMeta.time_range[0] > tensorTimeRange[1]),
+  );
+  const ready = tensorName && streamName && validLag && !streamDisjoint;
 
   const traceRequest = useMemo(
     () =>
@@ -450,6 +465,11 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
         >
           stack
         </button>
+        {streamDisjoint && (
+          <span style={{ color: "#ffd166" }}>
+            stream outside this tensor's time range — pick this day's stream
+          </span>
+        )}
         {traceQuery.isFetching && <span style={{ opacity: 0.6 }}>computing…</span>}
         {traceQuery.isError && (
           <span style={{ color: "#ef476f" }}>
