@@ -1194,3 +1194,49 @@ def test_display_offset_attr_overrides_native_default() -> None:
     )
     note = next(str(t) for t in out.attrs["display_transforms"] if str(t).startswith("native_offset"))
     assert float(note.split("offset=")[1].split(",")[0].rstrip(")")) == pytest.approx(90.0)
+
+
+def test_persistent_event_filter_and_average_range_check() -> None:
+    """Round-5 retest #1: event_average honours the persistent filter and
+    refuses a wrong-day stream loudly; event_step defaults to the filter."""
+    client = TestClient(create_app(_channel_tensor(), pair_mode=True))
+    ctx = PairContext(client=client)
+    df = pd.DataFrame({
+        "event_id": ["a", "b", "c", "d"],
+        "t": [0.2, 0.4, 0.6, 0.8],
+        "big": [True, False, True, False],
+    })
+    ctx.add_events("ripples", df)
+
+    ui = ctx.set_event_filter(where="big")
+    assert ui["event_filter"] == {"where": "big", "state": None}
+
+    # event_step defaults to the persistent filter (2 of 4 match).
+    r = ctx.next_event("ripples")
+    assert r["n_matching"] == 2 and r["where"] == "big"
+
+    # event_average walks the SAME subset: provenance reports 2 events used.
+    body = {
+        "view_type": "event_average",
+        "selection": {"time": 0.0, "freq": 0.0, "ap": 0, "ml": 0, "channel": None},
+        "event_average_params": {
+            "event_stream_name": "ripples",
+            "lag_window": [-0.05, 0.05],
+        },
+    }
+    resp = client.post("/api/v1/tensors/signal/slice", json=body)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["meta"]["event_average"]["n_events_used"] == 2
+
+    # Clearing restores the full stream.
+    ctx.set_event_filter()
+    resp = client.post("/api/v1/tensors/signal/slice", json=body)
+    assert resp.json()["meta"]["event_average"]["n_events_used"] == 4
+
+    # Wrong-day stream: every event outside the tensor's range → loud 400.
+    far = pd.DataFrame({"event_id": ["x"], "t": [5000.0]})
+    ctx.add_events("other day", far)
+    body["event_average_params"]["event_stream_name"] = "other day"
+    resp = client.post("/api/v1/tensors/signal/slice", json=body)
+    assert resp.status_code == 400
+    assert "outside this tensor's time range" in resp.json()["message"]

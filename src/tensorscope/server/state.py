@@ -175,6 +175,10 @@ class ServerState:
     # Band-filter overlay (round 5 (b)) + per-row height weights (round 5 (c)).
     band: tuple[float, float] | None = None
     row_weights: dict[str, float] = field(default_factory=dict)
+    # Persistent event filter (round-5 retest #1): {"where", "state"} applied
+    # to event_average and as the default for event_step (explicit per-call
+    # args win). Set via PUT /pair/event_filter; None = off.
+    event_filter: dict[str, str | None] | None = None
     # Agent-chosen grid preset + per-slot tensor routing (friction 4:
     # multi-tensor layout — e.g. probe_lanes with ecog+npx lanes).
     grid_layout: str | None = None
@@ -278,6 +282,7 @@ class ServerState:
             time_offsets=dict(self.time_offsets),
             band=self.band,
             row_weights=dict(self.row_weights),
+            event_filter=dict(self.event_filter) if self.event_filter else None,
         )
 
     def set_visible_channels(self, channels: list[int] | None) -> list[int] | None:
@@ -373,6 +378,17 @@ class ServerState:
         self.band = (float(lo_hz), float(hi_hz)) if lo_hz is not None and hi_hz is not None else None
         self.publish("band_changed", {"band": list(self.band) if self.band else None})
         return self.band
+
+    def set_event_filter(
+        self, where: str | None, state_name: str | None
+    ) -> dict[str, str | None] | None:
+        """Persist an event filter for stepping + averaging (both None clears)."""
+        if where is None and state_name is None:
+            self.event_filter = None
+        else:
+            self.event_filter = {"where": where, "state": state_name}
+        self.publish("event_filter_changed", {"filter": self.event_filter})
+        return self.event_filter
 
     def set_time_offset(self, tensor: str, offset_s: float) -> float:
         """Set (or clear, with 0) a tensor's view-time offset (round 4 #1)."""
@@ -754,6 +770,7 @@ class ServerState:
             self.processing.model_dump_json(),
             display.model_dump_json() if display is not None else "",
             float(self.time_offsets.get(name, 0.0)),
+            json.dumps(self.event_filter, sort_keys=True) if self.event_filter else "",
         )
 
     def _prepare_slice(
@@ -997,7 +1014,35 @@ class ServerState:
             raise KeyError(
                 f"event stream '{params.event_stream_name}' is not registered"
             )
-        event_times = np.asarray(stream.df[stream.time_col].values, dtype=float)
+        ev_df = stream.df
+        # Persistent pair filter (round-5 retest #1): the average must follow
+        # the SAME subset the agent steps through, not the whole stream.
+        if self.event_filter is not None:
+            ev_df = filter_event_df(
+                self,
+                ev_df,
+                stream.time_col,
+                self.event_filter.get("where"),
+                self.event_filter.get("state"),
+            )
+        event_times = np.asarray(ev_df[stream.time_col].values, dtype=float)
+
+        # Events outside this tensor's time range cannot anchor an epoch —
+        # a day-2 stream on a day-4 tensor silently averaged garbage
+        # (round-5 retest #1). Drop them, and say so when none remain.
+        if "time" in data.coords and data.coords["time"].size > 0:
+            tvals = data.coords["time"].values
+            tmin, tmax = float(tvals[0]), float(tvals[-1])
+            in_range = (event_times >= tmin) & (event_times <= tmax)
+            n_before = int(event_times.size)
+            event_times = event_times[in_range]
+            if n_before > 0 and event_times.size == 0:
+                raise ValueError(
+                    f"all {n_before} events of stream "
+                    f"'{params.event_stream_name}' fall outside this tensor's "
+                    f"time range [{tmin:.1f}, {tmax:.1f}] s — wrong day's "
+                    "stream for this tensor?"
+                )
 
         pre = -float(params.lag_window[0])
         post = float(params.lag_window[1])
@@ -1259,6 +1304,46 @@ def tensor_meta(node: TensorNode) -> TensorMetaDTO:
         coords=[coord_summary(node.data, dim) for dim in node.data.dims if dim in node.data.coords],
         attrs=_attrs_json(node.data),
     )
+
+
+def filter_event_df(
+    server_state: "ServerState",
+    df: "pd.DataFrame",
+    time_col: str,
+    where: str | None,
+    state_name: str | None,
+) -> "pd.DataFrame":
+    """Apply the pair event filter (attribute `where` + brainstate `state`).
+
+    ``where`` is a pandas ``DataFrame.query`` expression over the stream's
+    columns; ``state_name`` keeps events whose time falls in that brainstate
+    (code = index into the track's ``state_names``). ValueError → 400 with
+    the reason, so a typo'd column or state is debuggable from the client.
+    Shared by POST /pair/event_step and the event_average slice.
+    """
+    if where:
+        try:
+            df = df.query(where)
+        except Exception as exc:
+            raise ValueError(f"bad where expression {where!r}: {exc}") from None
+    if state_name:
+        bs = server_state.brainstates
+        if bs is None:
+            raise ValueError(
+                "no brainstate track registered — add_track('brainstate', …) first"
+            )
+        names = [n.strip() for n in str(bs.attrs.get("state_names", "")).split(",") if n.strip()]
+        if state_name not in names:
+            raise ValueError(f"unknown state {state_name!r}; states: {names}")
+        code = names.index(state_name)
+        tvals = np.asarray(bs.coords["time"].values, dtype=float)
+        codes = np.asarray(bs.values, dtype=int)
+        if tvals.size == 0:
+            return df.iloc[0:0]
+        ev_t = np.asarray(df[time_col].values, dtype=float)
+        idx = np.clip(np.searchsorted(tvals, ev_t, side="right") - 1, 0, tvals.size - 1)
+        df = df[codes[idx] == code]
+    return df
 
 
 def event_stream_meta(stream: EventStream) -> EventStreamMetaDTO:

@@ -14,6 +14,7 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { stackEventAverageSeries } from "./eventAverageStack";
+import { useEventStreamsStore } from "../../store/eventStreamsStore";
 import {
   decodeArrowSlice,
   extractEventAverage,
@@ -55,6 +56,17 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
   useEffect(() => {
     if (!streamName && defaultStream) setStreamName(defaultStream);
   }, [streamName, defaultStream]);
+  // Follow the ACTIVE pinned stream (agent set_event_streams / user pin):
+  // the panel otherwise latched the first-ever stream and silently averaged
+  // day-2 events on a day-4 tensor (D4R round-5 retest #1). The user can
+  // still pick another stream; the select re-follows on the next change.
+  const activeStreamName = useEventStreamsStore((s) => s.activeStreamName);
+  useEffect(() => {
+    if (activeStreamName && eventStreams.some((s) => s.name === activeStreamName)) {
+      setStreamName(activeStreamName);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStreamName]);
 
   const validLag = pre > 0 && post > 0;
   const ready = tensorName && streamName && validLag;
@@ -299,10 +311,15 @@ export function EventAverageView({ tensorName, eventStreams }: EventAverageViewP
       ctx.fillStyle = "rgba(255, 255, 255, 0.75)";
       ctx.font = "9px sans-serif";
       ctx.textAlign = "right";
+      // Label decimation: with many rows in a short panel the labels collide
+      // (18 rows in ~130 px, D4R round-5 retest #4) — draw only labels at
+      // least 11 px below the previous drawn one.
+      let lastLabelY = -Infinity;
       visible.forEach((s, idx) => {
         const y = valToY(offs[idx]);
-        if (y > MARGIN.top - 2 && y < MARGIN.top + plotH + 2) {
+        if (y > MARGIN.top - 2 && y < MARGIN.top + plotH + 2 && y - lastLabelY >= 11) {
           ctx.fillText(s.label.slice(0, 12), MARGIN.left - 4, y + 3);
+          lastLabelY = y;
         }
       });
     }

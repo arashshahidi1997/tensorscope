@@ -1063,6 +1063,17 @@ class PairBandDTO(BaseModel):
         return self
 
 
+class PairEventFilterDTO(BaseModel):
+    """PUT /pair/event_filter — persist a filter for stepping + averaging.
+
+    Applied to event_average and as the DEFAULT for event_step (explicit
+    per-call where/state win). Both None clears.
+    """
+
+    where: str | None = None
+    state: str | None = None
+
+
 class PairSidebarDTO(BaseModel):
     """PUT /pair/sidebar — point the user's sidebar at a tab (e.g. the event
     table) so the agent can bring a non-grid panel on screen."""
@@ -1103,3 +1114,5 @@ class PairUiDTO(BaseModel):
     band: tuple[float, float] | None = None
     # Per-row height weights (round 5 (c)).
     row_weights: dict[str, float] = Field(default_factory=dict)
+    # Persistent event filter for stepping + averaging, or None.
+    event_filter: dict[str, str | None] | None = None

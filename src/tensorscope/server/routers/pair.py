@@ -24,6 +24,7 @@ from tensorscope.server.models import (
     PairDisplayDTO,
     PairEventStepDTO,
     PairEventStepResultDTO,
+    PairEventFilterDTO,
     PairEventStreamsDTO,
     PairLayoutDTO,
     PairSidebarDTO,
@@ -37,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from tensorscope.server.routers.deps import SessionState, SessionStateDep
+from tensorscope.server.state import filter_event_df
 
 router = APIRouter(prefix="/pair", tags=["pair"])
 
@@ -70,6 +72,18 @@ def put_layout(body: PairLayoutDTO, session: SessionState = SessionStateDep) -> 
     """Set the grid preset and/or per-slot tensor routing (multi-probe lanes)."""
     _, state = session
     state.set_pair_layout(body.grid_layout, body.panel_tensors, body.row_weights)
+    return state.pair_ui_dto()
+
+
+@router.put(
+    "/event_filter", response_model=PairUiDTO, responses={400: {"model": ApiErrorDTO}}
+)
+def put_event_filter(
+    body: PairEventFilterDTO, session: SessionState = SessionStateDep
+) -> PairUiDTO:
+    """Persist an event filter for stepping + averaging (both None clears)."""
+    _, state = session
+    state.set_event_filter(body.where, body.state)
     return state.pair_ui_dto()
 
 
@@ -141,42 +155,6 @@ def put_display(
     return state.set_display_params(tensor, body)  # KeyError → 404
 
 
-def _filter_event_df(
-    server_state, df: "pd.DataFrame", time_col: str, where: str | None, state_name: str | None
-) -> "pd.DataFrame":
-    """Apply the event_step attribute filter (round-2 friction 3).
-
-    ``where`` is a pandas ``DataFrame.query`` expression over the stream's
-    columns; ``state_name`` keeps events whose time falls in that brainstate
-    (code = index into the track's ``state_names``). ValueError → 400 with
-    the reason, so a typo'd column or state is debuggable from the client.
-    """
-    if where:
-        try:
-            df = df.query(where)
-        except Exception as exc:
-            raise ValueError(f"bad where expression {where!r}: {exc}") from None
-    if state_name:
-        bs = server_state.brainstates
-        if bs is None:
-            raise ValueError(
-                "no brainstate track registered — add_track('brainstate', …) first"
-            )
-        names = [n.strip() for n in str(bs.attrs.get("state_names", "")).split(",") if n.strip()]
-        if state_name not in names:
-            raise ValueError(f"unknown state {state_name!r}; states: {names}")
-        code = names.index(state_name)
-        tvals = np.asarray(bs.coords["time"].values, dtype=float)
-        codes = np.asarray(bs.values, dtype=int)
-        if tvals.size == 0:
-            return df.iloc[0:0]
-        ev_t = np.asarray(df[time_col].values, dtype=float)
-        idx = np.clip(np.searchsorted(tvals, ev_t, side="right") - 1, 0, tvals.size - 1)
-        df = df[codes[idx] == code]
-    return df
-
-
-
 @router.post(
     "/event_step",
     response_model=PairEventStepResultDTO,
@@ -196,7 +174,13 @@ def post_event_step(
         raise KeyError(f"unknown event stream: {body.stream!r}")  # → 404
 
     current_t = float(state.app_state.selection.time)
-    df = _filter_event_df(state, stream.df, stream.time_col, body.where, body.state)
+    # Per-call filter args win; otherwise the session's persistent filter
+    # (PUT /pair/event_filter) applies, so stepping and the event average
+    # walk the SAME subset.
+    persistent = state.event_filter or {}
+    where = body.where if body.where is not None else persistent.get("where")
+    state_name = body.state if body.state is not None else persistent.get("state")
+    df = filter_event_df(state, stream.df, stream.time_col, where, state_name)
     n_matching = int(len(df))
     row = None
     if body.direction == "next":
@@ -216,8 +200,8 @@ def post_event_step(
             stepped=False,
             n_events=len(stream),
             n_matching=n_matching,
-            where=body.where,
-            state=body.state,
+            where=where,
+            state=state_name,
             selection=SelectionDTO.from_selection(state.app_state.selection),
             viewport=ViewportDTO.from_viewport(state.app_state.viewport),
         )
@@ -253,8 +237,8 @@ def post_event_step(
         stepped=True,
         n_events=len(stream),
         n_matching=n_matching,
-        where=body.where,
-        state=body.state,
+        where=where,
+        state=state_name,
         record=record,
         selection=updated,
         viewport=viewport,

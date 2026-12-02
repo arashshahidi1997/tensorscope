@@ -148,6 +148,18 @@ class PairContext:
         resp.raise_for_status()
         return resp.json()
 
+    def set_event_filter(
+        self, where: str | None = None, state: str | None = None
+    ) -> dict[str, Any]:
+        """Persist an event filter: event_average uses it, and next/prev_event
+        default to it (explicit per-call where/state still win). No args =
+        clear. Same semantics as next_event's where/state."""
+        resp = self._client.put(
+            "/api/v1/pair/event_filter", json={"where": where, "state": state}
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     def set_band(
         self, lo_hz: float | None = None, hi_hz: float | None = None
     ) -> dict[str, Any]:

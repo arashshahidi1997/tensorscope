@@ -49,6 +49,7 @@ type StreamMessage =
       };
     }
   | { type: "band_changed"; payload: { band: [number, number] | null } }
+  | { type: "event_filter_changed"; payload: { filter: Record<string, string | null> | null } }
   | { type: "time_offset_changed"; payload: { tensor: string; offset_s: number } };
 
 export interface PairingStreamOptions {
@@ -302,7 +303,10 @@ export function applyPairUiDiff(
   if (changed("grid_layout") || changed("panel_tensors") || changed("row_weights")) {
     applyServerLayout(ui.grid_layout, ui.panel_tensors, ui.row_weights);
   }
-  if (prev !== null && changed("band")) {
+  if (changed("band") && (prev !== null || ui.band)) {
+    // Boot too (prev === null): a page reload after set_band must restore the
+    // overlay. A null band on boot is left alone so a user's own preset
+    // isn't stomped when the agent never touched the band.
     applyServerBand(ui.band ?? null);
   }
   if (changed("visible_channels")) {
@@ -321,7 +325,7 @@ export function applyPairUiDiff(
   if (changed("sidebar_tab") && ui.sidebar_tab) {
     applyServerSidebarTab(ui.sidebar_tab);
   }
-  if (prev !== null && changed("time_offsets")) {
+  if (prev !== null && (changed("time_offsets") || changed("event_filter"))) {
     invalidateSlices(queryClient);
   }
   if (prev !== null && ui.rev !== prev.rev) {
@@ -402,6 +406,10 @@ export function handlePairingMessage(raw: string, queryClient: QueryClient): voi
       break;
     case "band_changed":
       applyServerBand(msg.payload?.band ?? null);
+      break;
+    case "event_filter_changed":
+      // Applied server-side inside the event_average slice; refetch.
+      invalidateSlices(queryClient);
       break;
     case "time_offset_changed":
       // The offset is applied server-side inside the slice; refetch.

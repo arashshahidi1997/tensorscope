@@ -414,6 +414,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     v2SpectrogramNpxData,
     v2NavigatorData,
     v2BandpassData,
+    v2BandpassNpxData,
     v2SpatialData,
     v2ScatterValues,
     electrodes,
@@ -749,6 +750,7 @@ export function WorkspaceMain({ onCommitSelection, renderNavigator }: WorkspaceM
     viewElements["timeseries_npx"] = v2TimeseriesNpxData ? (
       <TimeseriesSliceView
         v2Data={v2TimeseriesNpxData}
+        v2BandpassData={v2BandpassNpxData}
         bandPreset={bandPreset}
         bandActive={activeBand}
         focusChannel={null}

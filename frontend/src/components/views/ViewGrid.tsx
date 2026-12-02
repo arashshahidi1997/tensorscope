@@ -88,7 +88,15 @@ export function ViewGrid({
             <div
               key={row.id}
               className={rowClassName}
-              style={rowActive ? { minHeight: `${row.minHeight}px`, flex: `${laneWeights[row.id] ?? 1} 1 ${row.minHeight}px` } : undefined}
+              style={rowActive ? {
+                minHeight: `${row.minHeight}px`,
+                // With an agent weight, flex-basis must be 0: a ~300px basis
+                // eats most of the height before grow runs, so 1-vs-2 weights
+                // split ~45/55 instead of 1/3–2/3 (D4R round-5 retest #3).
+                flex: row.id in laneWeights
+                  ? `${laneWeights[row.id]} 1 0px`
+                  : `1 1 ${row.minHeight}px`,
+              } : undefined}
             >
               {row.slots.map((slot) => {
                 // Slot identity (slotId ?? viewId) keys viewElements / overrides

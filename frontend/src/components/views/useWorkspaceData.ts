@@ -326,6 +326,21 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
       : null,
     "TimeseriesNpx",
   );
+  // Filtered-band overlay for the npx lane (D4R round-5 retest #2): the main
+  // bandpass query is pinned to the `timeseries` slot's tensor, so the second
+  // lane showed raw traces whatever the band. Same band, the lane's request.
+  const bandpassNpxRequest =
+    flags.hasTimeseriesNpx && activeBand
+      ? {
+          ...makeDefaultSliceRequest("timeseries", selectionDraft, timeseriesFetchWindow, timeseriesPixelWidth, coordNativeFs(timeCoord)),
+          bandpass: { lo_hz: activeBand[0], hi_hz: activeBand[1] },
+        }
+      : null;
+  const timeseriesBandpassNpxQuery = useV2TimeseriesQuery(
+    tensorFor("timeseries_npx"),
+    bandpassNpxRequest,
+    "TimeseriesBandpassNpx",
+  );
   const spectrogramNpxV2Query = useV2SpectrogramQuery(
     tensorFor("spectrogram_npx"),
     flags.hasSpectrogramNpx
@@ -357,6 +372,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
   const v2SpectrogramData = useStickyData(spectrogramLiveV2Query.data);
   const v2NavigatorData = useStickyData(navigatorV2Query.data);
   const v2BandpassData = useStickyData(timeseriesBandpassQuery.data, Boolean(activeBand));
+  const v2BandpassNpxData = useStickyData(timeseriesBandpassNpxQuery.data, Boolean(activeBand));
   const v2SpatialData = useStickyData(spatialV2Query.data);
   const v2ScatterValues = useStickyData(spatialScatterQuery.data);
   const v2PsdLiveData = useStickyData(psdLiveV2Query.data);
@@ -402,6 +418,7 @@ export function useWorkspaceData(params: WorkspaceDataParams) {
     v2PsdLiveData,
     v2PsdAverageData,
     v2TimeseriesNpxData,
+    v2BandpassNpxData,
     v2SpectrogramNpxData,
     // Raw query handles for the render's loading/error branches.
     depthMapSliceQuery,

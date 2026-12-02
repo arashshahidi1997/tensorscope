@@ -75,6 +75,8 @@ export type PairUiDTO = {
   band?: [number, number] | null;
   /** Agent-set per-row height weights (row id → flex-grow). */
   row_weights?: Record<string, number>;
+  /** Persistent event filter for stepping + averaging, or null. */
+  event_filter?: Record<string, string | null> | null;
 };
 
 export type EventStyleDTO = {
